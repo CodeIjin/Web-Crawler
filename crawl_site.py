@@ -647,6 +647,12 @@ def parse_args():
         help="Skip automatically running the WCAG compliance scan after crawling."
     )
     parser.add_argument(
+        "--engine",
+        choices=["both", "axe", "ibm"],
+        default="both",
+        help="Accessibility engine to run: 'both' (Deque axe-core + IBM Equal Access side by side), 'axe', or 'ibm' (default: both)"
+    )
+    parser.add_argument(
         "--db",
         default=DEFAULT_DB_PATH,
         help=f"Path to SQLite database (default: {DEFAULT_DB_PATH})"
@@ -704,7 +710,8 @@ if __name__ == "__main__":
 
     if not args.no_scan:
         print("\n" + "=" * 75)
-        print(" [>] AUTOMATICALLY STARTING WCAG COMPLIANCE SCAN (A, AA, AAA)...")
+        print(f" [>] AUTOMATICALLY STARTING WCAG COMPLIANCE SCAN (Mode: {args.engine.upper()})...")
+        print("     Engines: Deque axe-core & IBM Equal Access Accessibility Checker")
         print("=" * 75 + "\n")
         try:
             from wcag_scan import run_scan
@@ -713,7 +720,8 @@ if __name__ == "__main__":
                 run_id=run_id,
                 db_path=args.db,
                 cookie=args.cookie,
-                cookies_file=cookies_file
+                cookies_file=cookies_file,
+                engine=args.engine
             )
             # Export freshest CSVs from database
             db_export_to_csv(db_path=args.db, run_id=run_id)

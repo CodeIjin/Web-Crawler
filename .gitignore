@@ -3,6 +3,7 @@
 venv/
 env/
 ENV/
+equal-access/
 
 # Python cache & artifacts
 __pycache__/

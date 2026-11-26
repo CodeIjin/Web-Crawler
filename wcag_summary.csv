@@ -1,8 +1,0 @@
-page,wcag_level,rule,impact,wcag_criteria,description,instances,help_url
-https://quotes.toscrape.com/,WCAG A,link-in-text-block,serious,1.4.1,Links must be distinguishable without relying on color,1,https://dequeuniversity.com/rules/axe/4.14/link-in-text-block?application=axeAPI
-https://quotes.toscrape.com/,WCAG AA,color-contrast,serious,1.4.3,Elements must meet minimum color contrast ratio thresholds,63,https://dequeuniversity.com/rules/axe/4.14/color-contrast?application=axeAPI
-https://quotes.toscrape.com/,WCAG AAA,color-contrast-enhanced,serious,1.4.6,Elements must meet enhanced color contrast ratio thresholds,2,https://dequeuniversity.com/rules/axe/4.14/color-contrast-enhanced?application=axeAPI
-https://quotes.toscrape.com/login,WCAG A,label,critical,4.1.2,Form elements must have labels,1,https://dequeuniversity.com/rules/axe/4.14/label?application=axeAPI
-https://quotes.toscrape.com/login,WCAG A,link-in-text-block,serious,1.4.1,Links must be distinguishable without relying on color,1,https://dequeuniversity.com/rules/axe/4.14/link-in-text-block?application=axeAPI
-https://quotes.toscrape.com/login,WCAG AA,color-contrast,serious,1.4.3,Elements must meet minimum color contrast ratio thresholds,4,https://dequeuniversity.com/rules/axe/4.14/color-contrast?application=axeAPI
-https://quotes.toscrape.com/login,WCAG AAA,color-contrast-enhanced,serious,1.4.6,Elements must meet enhanced color contrast ratio thresholds,2,https://dequeuniversity.com/rules/axe/4.14/color-contrast-enhanced?application=axeAPI

@@ -119,6 +119,7 @@ def init_db(db_path=DEFAULT_DB_PATH):
                 failing_selector_sample TEXT,
                 failing_html_sample TEXT,
                 help_url TEXT,
+                engine TEXT DEFAULT 'axe-core',
                 FOREIGN KEY (run_id) REFERENCES crawl_runs(run_id) ON DELETE CASCADE
             )
         """)
@@ -138,10 +139,53 @@ def init_db(db_path=DEFAULT_DB_PATH):
             )
         """)
 
+        # 6. Side-by-Side Dual Engine Comparison table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS wcag_comparisons (
+                comparison_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                page_url TEXT NOT NULL,
+                axe_total_violations INTEGER DEFAULT 0,
+                ibm_total_violations INTEGER DEFAULT 0,
+                violations_diff INTEGER DEFAULT 0,
+                axe_overall_status TEXT,
+                ibm_overall_status TEXT,
+                overall_agreement TEXT,
+                axe_a_status TEXT,
+                ibm_a_status TEXT,
+                axe_aa_status TEXT,
+                ibm_aa_status TEXT,
+                axe_aaa_status TEXT,
+                ibm_aaa_status TEXT,
+                common_criteria TEXT,
+                axe_only_criteria TEXT,
+                ibm_only_criteria TEXT,
+                FOREIGN KEY (run_id) REFERENCES crawl_runs(run_id) ON DELETE CASCADE,
+                UNIQUE(run_id, page_url)
+            )
+        """)
+
+        # Schema migrations for existing databases (must run before indexes on new columns)
+        cursor.execute("PRAGMA table_info(wcag_violations)")
+        v_cols = [r["name"] for r in cursor.fetchall()]
+        if "engine" not in v_cols:
+            cursor.execute("ALTER TABLE wcag_violations ADD COLUMN engine TEXT DEFAULT 'axe-core'")
+
+        cursor.execute("PRAGMA table_info(crawled_pages)")
+        p_cols = [r["name"] for r in cursor.fetchall()]
+        if "ibm_wcag_a_status" not in p_cols:
+            cursor.execute("ALTER TABLE crawled_pages ADD COLUMN ibm_wcag_a_status TEXT DEFAULT 'Untested'")
+            cursor.execute("ALTER TABLE crawled_pages ADD COLUMN ibm_wcag_aa_status TEXT DEFAULT 'Untested'")
+            cursor.execute("ALTER TABLE crawled_pages ADD COLUMN ibm_wcag_aaa_status TEXT DEFAULT 'Untested'")
+            cursor.execute("ALTER TABLE crawled_pages ADD COLUMN ibm_overall_wcag_status TEXT DEFAULT 'Untested'")
+            cursor.execute("ALTER TABLE crawled_pages ADD COLUMN ibm_total_violations INTEGER DEFAULT 0")
+            cursor.execute("ALTER TABLE crawled_pages ADD COLUMN comparison_agreement TEXT DEFAULT 'Untested'")
+
         # Performance Indexes
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_crawled_pages_url ON crawled_pages(run_id, url)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_wcag_violations_level ON wcag_violations(run_id, wcag_level)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_wcag_violations_page ON wcag_violations(run_id, page_url)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_wcag_violations_engine ON wcag_violations(run_id, engine)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_page_links_source ON page_links(run_id, source_url)")
 
         conn.commit()
@@ -219,13 +263,23 @@ def record_page(run_id, page_record, db_path=DEFAULT_DB_PATH):
         conn.commit()
 
 
-def record_wcag_page_results(run_id, url, title, depth, compliance_summary, violations, db_path=DEFAULT_DB_PATH):
+def record_wcag_page_results(
+    run_id,
+    url,
+    title,
+    depth,
+    compliance_summary,
+    violations,
+    engine="axe-core",
+    db_path=DEFAULT_DB_PATH
+):
     """
     Stores WCAG evaluation results for a page:
       - Updates crawled_pages with Level A, AA, AAA pass/fail metrics
-      - Inserts individual violations tagged with WCAG A, AA, AAA
+      - Inserts individual violations tagged with WCAG A, AA, AAA and engine identifier
       - Inserts individual failing DOM nodes
     """
+    init_db(db_path)
     a_status = compliance_summary.get("level_a", "Untested")
     aa_status = compliance_summary.get("level_aa", "Untested")
     aaa_status = compliance_summary.get("level_aaa", "Untested")
@@ -235,69 +289,89 @@ def record_wcag_page_results(run_id, url, title, depth, compliance_summary, viol
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
 
-        cursor.execute("""
-            UPDATE crawled_pages SET
-                scanned_for_wcag = 1,
-                wcag_a_status = ?,
-                wcag_aa_status = ?,
-                wcag_aaa_status = ?,
-                overall_wcag_status = ?,
-                total_violations = ?
-            WHERE run_id = ? AND url = ?
-        """, (a_status, aa_status, aaa_status, overall, total_violations, run_id, url))
+        if engine == "ibm-equal-access":
+            cursor.execute("""
+                UPDATE crawled_pages SET
+                    scanned_for_wcag = 1,
+                    ibm_wcag_a_status = ?,
+                    ibm_wcag_aa_status = ?,
+                    ibm_wcag_aaa_status = ?,
+                    ibm_overall_wcag_status = ?,
+                    ibm_total_violations = ?
+                WHERE run_id = ? AND url = ?
+            """, (a_status, aa_status, aaa_status, overall, total_violations, run_id, url))
+        else:
+            cursor.execute("""
+                UPDATE crawled_pages SET
+                    scanned_for_wcag = 1,
+                    wcag_a_status = ?,
+                    wcag_aa_status = ?,
+                    wcag_aaa_status = ?,
+                    overall_wcag_status = ?,
+                    total_violations = ?
+                WHERE run_id = ? AND url = ?
+            """, (a_status, aa_status, aaa_status, overall, total_violations, run_id, url))
 
         for v in violations:
-            tags = v.get("tags", [])
-            tag_set = set(tags)
-            if tag_set & {"wcag2aaa", "wcag21aaa", "wcag22aaa"}:
-                level = "WCAG AAA"
-            elif tag_set & {"wcag2aa", "wcag21aa", "wcag22aa"}:
-                level = "WCAG AA"
-            elif tag_set & {"wcag2a", "wcag21a", "wcag22a"}:
-                level = "WCAG A"
-            else:
-                level = "WCAG A"
+            # Support both raw axe-core violation and pre-normalized / IBM violation dicts
+            level = v.get("wcag_level")
+            criteria_str = v.get("wcag_criteria")
 
-            refs = []
-            for t in tags:
-                if t.startswith("wcag") and t[4:].isdigit():
-                    num = t[4:]
-                    if len(num) == 3:
-                        refs.append(f"{num[0]}.{num[1]}.{num[2]}")
-                    elif len(num) == 4:
-                        refs.append(f"{num[0]}.{num[1]}.{num[2:]}")
-                    else:
-                        refs.append(num)
-            criteria_str = ", ".join(sorted(set(refs))) if refs else "N/A"
+            if not level or not criteria_str:
+                tags = v.get("tags", [])
+                tag_set = set(tags)
+                if tag_set & {"wcag2aaa", "wcag21aaa", "wcag22aaa"}:
+                    level = "WCAG AAA"
+                elif tag_set & {"wcag2aa", "wcag21aa", "wcag22aa"}:
+                    level = "WCAG AA"
+                elif tag_set & {"wcag2a", "wcag21a", "wcag22a"}:
+                    level = "WCAG A"
+                elif "best-practice" in tag_set:
+                    level = "Best Practice"
+                else:
+                    level = "WCAG A"
+
+                refs = []
+                for t in tags:
+                    if t.startswith("wcag") and t[4:].isdigit():
+                        num = t[4:]
+                        if len(num) == 3:
+                            refs.append(f"{num[0]}.{num[1]}.{num[2]}")
+                        elif len(num) == 4:
+                            refs.append(f"{num[0]}.{num[1]}.{num[2:]}")
+                        else:
+                            refs.append(num)
+                criteria_str = ", ".join(sorted(set(refs))) if refs else "N/A"
 
             impact = v.get("impact", "moderate")
-            rule_id = v.get("id", "")
-            description = v.get("help", "")
-            help_url = v.get("helpUrl", "")
+            rule_id = v.get("rule_id") or v.get("id", "")
+            description = v.get("description") or v.get("help") or v.get("message", "")
+            help_url = v.get("help_url") or v.get("helpUrl", "")
             nodes = v.get("nodes", [])
 
-            sample_selector = " ".join(nodes[0].get("target", [])) if nodes else ""
-            sample_html = (nodes[0].get("html") or "").replace("\n", " ").strip()[:150] if nodes else ""
+            sample_selector = v.get("failing_selector_sample") or (" ".join(nodes[0].get("target", [])) if nodes else "")
+            sample_html = v.get("failing_html_sample") or ((nodes[0].get("html") or "").replace("\n", " ").strip()[:150] if nodes else "")
+            inst_count = v.get("instances") or v.get("instances_count") or (len(nodes) if nodes else 1)
 
             cursor.execute("""
                 INSERT INTO wcag_violations (
                     run_id, page_url, page_title, depth, wcag_level,
                     wcag_criteria, impact, rule_id, instances_count,
-                    description, failing_selector_sample, failing_html_sample, help_url
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    description, failing_selector_sample, failing_html_sample, help_url, engine
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 run_id, url, title, depth, level,
-                criteria_str, impact, rule_id, len(nodes),
-                description, sample_selector, sample_html, help_url
+                criteria_str, impact, rule_id, inst_count,
+                description, sample_selector, sample_html, help_url, engine
             ))
             violation_id = cursor.lastrowid
 
             node_records = []
             for n in nodes:
-                target_str = " ".join(n.get("target", []))
+                target_str = " ".join(n.get("target", [])) if isinstance(n.get("target"), list) else str(n.get("target", ""))
                 html_str = (n.get("html") or "").replace("\n", " ").strip()
                 summary_msgs = [m.get("message", "") for m in (n.get("all", []) + n.get("any", []) + n.get("none", []))]
-                fail_summary = "; ".join([s for s in summary_msgs if s])[:300]
+                fail_summary = (n.get("failureSummary") or "; ".join([s for s in summary_msgs if s]))[:300]
                 node_records.append((violation_id, run_id, url, target_str, html_str, fail_summary))
 
             if node_records:
@@ -306,6 +380,70 @@ def record_wcag_page_results(run_id, url, title, depth, compliance_summary, viol
                         violation_id, run_id, page_url, target_selector, html_snippet, failure_summary
                     ) VALUES (?, ?, ?, ?, ?, ?)
                 """, node_records)
+
+        conn.commit()
+
+
+def record_page_comparison(run_id, url, comparison_data, db_path=DEFAULT_DB_PATH):
+    """
+    Stores or updates side-by-side comparison between Deque axe-core and IBM Equal Access for a page.
+    """
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        common_crit = comparison_data.get("common_criteria", [])
+        axe_only_crit = comparison_data.get("axe_only_criteria", [])
+        ibm_only_crit = comparison_data.get("ibm_only_criteria", [])
+
+        cursor.execute("""
+            INSERT INTO wcag_comparisons (
+                run_id, page_url, axe_total_violations, ibm_total_violations, violations_diff,
+                axe_overall_status, ibm_overall_status, overall_agreement,
+                axe_a_status, ibm_a_status, axe_aa_status, ibm_aa_status,
+                axe_aaa_status, ibm_aaa_status, common_criteria, axe_only_criteria, ibm_only_criteria
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, page_url) DO UPDATE SET
+                axe_total_violations = excluded.axe_total_violations,
+                ibm_total_violations = excluded.ibm_total_violations,
+                violations_diff = excluded.violations_diff,
+                axe_overall_status = excluded.axe_overall_status,
+                ibm_overall_status = excluded.ibm_overall_status,
+                overall_agreement = excluded.overall_agreement,
+                axe_a_status = excluded.axe_a_status,
+                ibm_a_status = excluded.ibm_a_status,
+                axe_aa_status = excluded.axe_aa_status,
+                ibm_aa_status = excluded.ibm_aa_status,
+                axe_aaa_status = excluded.axe_aaa_status,
+                ibm_aaa_status = excluded.ibm_aaa_status,
+                common_criteria = excluded.common_criteria,
+                axe_only_criteria = excluded.axe_only_criteria,
+                ibm_only_criteria = excluded.ibm_only_criteria
+        """, (
+            run_id,
+            url,
+            comparison_data.get("axe_total_violations", 0),
+            comparison_data.get("ibm_total_violations", 0),
+            comparison_data.get("violations_diff", 0),
+            comparison_data.get("axe_overall_status", "Untested"),
+            comparison_data.get("ibm_overall_status", "Untested"),
+            comparison_data.get("overall_agreement", "N/A"),
+            comparison_data.get("axe_a_status", "Untested"),
+            comparison_data.get("ibm_a_status", "Untested"),
+            comparison_data.get("axe_aa_status", "Untested"),
+            comparison_data.get("ibm_aa_status", "Untested"),
+            comparison_data.get("axe_aaa_status", "Untested"),
+            comparison_data.get("ibm_aaa_status", "Untested"),
+            ", ".join(common_crit) if isinstance(common_crit, list) else str(common_crit),
+            ", ".join(axe_only_crit) if isinstance(axe_only_crit, list) else str(axe_only_crit),
+            ", ".join(ibm_only_crit) if isinstance(ibm_only_crit, list) else str(ibm_only_crit),
+        ))
+
+        # Also update crawled_pages comparison_agreement
+        cursor.execute("""
+            UPDATE crawled_pages
+            SET comparison_agreement = ?
+            WHERE run_id = ? AND url = ?
+        """, (comparison_data.get("overall_agreement", "N/A"), run_id, url))
 
         conn.commit()
 
@@ -377,7 +515,10 @@ def export_to_csv(
     run_id=None,
     out_compliance="wcag_compliance_report.csv",
     out_pages="wcag_page_compliance.csv",
-    out_elements="wcag_failing_elements.csv"
+    out_elements="wcag_failing_elements.csv",
+    out_page_comparison="wcag_page_comparison.csv",
+    out_comparison_report="wcag_comparison_report.csv",
+    out_ibm_compliance="wcag_ibm_compliance_report.csv"
 ):
     """
     Downloads/exports full audit data from the SQLite database into downloadable CSV files.
@@ -392,31 +533,6 @@ def export_to_csv(
 
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
-
-        # 1. Export Hierarchical WCAG Compliance Report CSV
-        cursor.execute("""
-            SELECT page_url, page_title, depth, wcag_level, wcag_criteria,
-                   impact, rule_id, instances_count AS instances, description,
-                   failing_selector_sample, failing_html_sample, help_url
-            FROM wcag_violations
-            WHERE run_id = ?
-            ORDER BY page_url,
-                     CASE wcag_level
-                         WHEN 'WCAG A' THEN 1
-                         WHEN 'WCAG AA' THEN 2
-                         WHEN 'WCAG AAA' THEN 3
-                         ELSE 4
-                     END,
-                     CASE impact
-                         WHEN 'critical' THEN 1
-                         WHEN 'serious' THEN 2
-                         WHEN 'moderate' THEN 3
-                         WHEN 'minor' THEN 4
-                         ELSE 5
-                     END,
-                     wcag_criteria, rule_id
-        """, (run_id,))
-        violations = [dict(r) for r in cursor.fetchall()]
 
         def safe_write(filepath, fieldnames, rows):
             try:
@@ -435,6 +551,31 @@ def export_to_csv(
                     writer.writerows(rows)
                 return fallback
 
+        # 1. Export Hierarchical WCAG Compliance Report CSV (Axe-Core / Primary)
+        cursor.execute("""
+            SELECT page_url, page_title, depth, wcag_level, wcag_criteria,
+                   impact, rule_id, instances_count AS instances, description,
+                   failing_selector_sample, failing_html_sample, help_url
+            FROM wcag_violations
+            WHERE run_id = ? AND (engine = 'axe-core' OR engine IS NULL)
+            ORDER BY page_url,
+                     CASE wcag_level
+                         WHEN 'WCAG A' THEN 1
+                         WHEN 'WCAG AA' THEN 2
+                         WHEN 'WCAG AAA' THEN 3
+                         ELSE 4
+                     END,
+                     CASE impact
+                         WHEN 'critical' THEN 1
+                         WHEN 'serious' THEN 2
+                         WHEN 'moderate' THEN 3
+                         WHEN 'minor' THEN 4
+                         ELSE 5
+                     END,
+                     wcag_criteria, rule_id
+        """, (run_id,))
+        violations = [dict(r) for r in cursor.fetchall()]
+
         comp_fields = [
             "page_url", "page_title", "depth", "wcag_level", "wcag_criteria",
             "impact", "rule_id", "instances", "description",
@@ -442,7 +583,7 @@ def export_to_csv(
         ]
         f1 = safe_write(out_compliance, comp_fields, violations)
 
-        # 2. Export Page Compliance Matrix CSV
+        # 2. Export Page Compliance Matrix CSV (Axe-Core / Primary)
         cursor.execute("""
             SELECT p.url AS page_url, p.title AS page_title, p.depth,
                    p.wcag_a_status, p.wcag_aa_status, p.wcag_aaa_status,
@@ -453,7 +594,7 @@ def export_to_csv(
                    COALESCE(SUM(CASE WHEN v.impact = 'moderate' THEN 1 ELSE 0 END), 0) AS moderate_count,
                    COALESCE(SUM(CASE WHEN v.impact = 'minor' THEN 1 ELSE 0 END), 0) AS minor_count
             FROM crawled_pages p
-            LEFT JOIN wcag_violations v ON p.run_id = v.run_id AND p.url = v.page_url
+            LEFT JOIN wcag_violations v ON p.run_id = v.run_id AND p.url = v.page_url AND (v.engine = 'axe-core' OR v.engine IS NULL)
             WHERE p.run_id = ?
             GROUP BY p.url
             ORDER BY p.depth, p.url
@@ -485,12 +626,68 @@ def export_to_csv(
         ]
         f3 = safe_write(out_elements, elem_fields, element_rows)
 
+        # 4. Export IBM Equal Access Compliance Report CSV (if IBM scan was run)
+        cursor.execute("""
+            SELECT page_url, page_title, depth, wcag_level, wcag_criteria,
+                   impact, rule_id, instances_count AS instances, description,
+                   failing_selector_sample, failing_html_sample, help_url
+            FROM wcag_violations
+            WHERE run_id = ? AND engine = 'ibm-equal-access'
+            ORDER BY page_url,
+                     CASE wcag_level
+                         WHEN 'WCAG A' THEN 1
+                         WHEN 'WCAG AA' THEN 2
+                         WHEN 'WCAG AAA' THEN 3
+                         ELSE 4
+                     END,
+                     wcag_criteria, rule_id
+        """, (run_id,))
+        ibm_violations = [dict(r) for r in cursor.fetchall()]
+        f4 = None
+        if ibm_violations:
+            f4 = safe_write(out_ibm_compliance, comp_fields, ibm_violations)
+
+        # 5. Export Side-by-Side Page Comparison Matrix CSV
+        cursor.execute("""
+            SELECT c.page_url, p.title AS page_title, p.depth,
+                   c.axe_total_violations, c.ibm_total_violations, c.violations_diff,
+                   c.axe_a_status, c.ibm_a_status,
+                   CASE WHEN c.axe_a_status = c.ibm_a_status THEN 'AGREE' ELSE 'DIVERGE' END AS a_agreement,
+                   c.axe_aa_status, c.ibm_aa_status,
+                   CASE WHEN c.axe_aa_status = c.ibm_aa_status THEN 'AGREE' ELSE 'DIVERGE' END AS aa_agreement,
+                   c.axe_aaa_status, c.ibm_aaa_status,
+                   CASE WHEN c.axe_aaa_status = c.ibm_aaa_status THEN 'AGREE' ELSE 'DIVERGE' END AS aaa_agreement,
+                   c.axe_overall_status, c.ibm_overall_status, c.overall_agreement,
+                   c.common_criteria, c.axe_only_criteria, c.ibm_only_criteria
+            FROM wcag_comparisons c
+            LEFT JOIN crawled_pages p ON c.run_id = p.run_id AND c.page_url = p.url
+            WHERE c.run_id = ?
+            ORDER BY p.depth, c.page_url
+        """, (run_id,))
+        comp_rows = [dict(r) for r in cursor.fetchall()]
+        f5 = None
+        if comp_rows:
+            comp_page_fields = [
+                "page_url", "page_title", "depth",
+                "axe_total_violations", "ibm_total_violations", "violations_diff",
+                "axe_a_status", "ibm_a_status", "a_agreement",
+                "axe_aa_status", "ibm_aa_status", "aa_agreement",
+                "axe_aaa_status", "ibm_aaa_status", "aaa_agreement",
+                "axe_overall_status", "ibm_overall_status", "overall_agreement",
+                "common_criteria", "axe_only_criteria", "ibm_only_criteria"
+            ]
+            f5 = safe_write(out_page_comparison, comp_page_fields, comp_rows)
+
         print("\n" + "=" * 70)
         print(f"  EXPORT COMPLETED FOR RUN: {run_id}")
         print("=" * 70)
         print(f"  -> {f1} (Hierarchical breakdown labeled WCAG A, AA, AAA)")
         print(f"  -> {f2} (Page-by-page compliance matrix)")
         print(f"  -> {f3} (Developer element-level selector/HTML remediation list)")
+        if f4:
+            print(f"  -> {f4} (IBM Equal Access hierarchical compliance breakdown)")
+        if f5:
+            print(f"  -> {f5} (Side-by-side Page Comparison Matrix: Axe-Core vs IBM)")
         print("=" * 70 + "\n")
 
 

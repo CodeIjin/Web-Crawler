@@ -1,6 +1,8 @@
-# Full-Site Web Crawler & WCAG Accessibility Audit Suite
+# Full-Site Web Crawler & Dual-Engine WCAG Accessibility Audit Suite
 
-A robust, two-stage Python pipeline that crawls an entire website (including all subdomains), maps its complete link structure, and executes automated **WCAG 2.0 / 2.1 / 2.2 (Level A, AA, and AAA)** accessibility scans using **Playwright** and official **Deque axe-core** ([https://github.com/dequelabs/axe-core](https://github.com/dequelabs/axe-core)).
+A robust, two-stage Python pipeline that crawls an entire website (including all subdomains), maps its complete link structure, and executes automated **WCAG 2.0 / 2.1 / 2.2 (Level A, AA, and AAA)** accessibility scans using **Playwright** with **two industry-standard testing engines running side by side for direct result comparison**:
+1. **Deque axe-core** ([https://github.com/dequelabs/axe-core](https://github.com/dequelabs/axe-core))
+2. **IBM Equal Access Accessibility Checker** ([https://github.com/IBMa/equal-access](https://github.com/IBMa/equal-access))
 
 ---
 
@@ -28,21 +30,21 @@ A robust, two-stage Python pipeline that crawls an entire website (including all
                      │
                      ▼
         ┌─────────────────────────────────────────────────────┐
-        │       Stage 2: Automatic WCAG Compliance Scan       │
-        │  - Automatically triggered upon crawl completion    │
-        │  - Headless Chromium browser via Playwright         │
-        │  - Evaluates live JS-rendered DOM with axe-core     │
-        │  - Checks WCAG 2.0 / 2.1 / 2.2: Levels A, AA, AAA   │
+        │      Stage 2: Side-by-Side Dual-Engine WCAG Audit   │
+        │  - Evaluates live JS-rendered DOM in Playwright     │
+        │  - Engine 1: Deque axe-core (official axe.min.js)   │
+        │  - Engine 2: IBM Equal Access (official ace.js)     │
+        │  - Audits WCAG 2.0 / 2.1 / 2.2: Levels A, AA, AAA   │
         └──────────────────────────┬──────────────────────────┘
                                    │
-                     ┌─────────────┴─────────────┐
-                     ▼                           ▼
-        `wcag_compliance_report.csv`    `wcag_page_compliance.csv`
-       (Hierarchical A / AA / AAA)     (Page-level pass/fail matrix)
-                     │
-                     ▼
-             `wcag_results.json`
-          (Full element DOM/CSS/HTML)
+      ┌────────────────────────────┼────────────────────────────┐
+      ▼                            ▼                            ▼
+`wcag_page_comparison.csv` `wcag_comparison_report.csv` `wcag_comparison_summary.csv`
+(Side-by-side Page Matrix) (Detailed Rule Comparison)  (Site-Wide Agreement Stats)
+      │                            │                            │
+      ▼                            ▼                            ▼
+`wcag_compliance_report.csv` `wcag_ibm_compliance_report.csv` `wcag_results.json`
+(Axe-Core Breakdown)       (IBM Equal Access Breakdown) (Dual-Engine Full JSON)
 ```
 
 ---
@@ -61,18 +63,23 @@ A robust, two-stage Python pipeline that crawls an entire website (including all
 - **Sitemap Support**: Automatically inspects `sitemap.xml` and sitemap indexes to find unlinked orphan pages.
 - **Flexible Controls**: Configurable request delay, optional page limit caps, or `--unlimited` traversal mode.
 
-### Stage 2: Official axe-core WCAG Accessibility Scanner (`wcag_scan.py`)
-- **Official Deque `axe-core` Integration**: Directly integrates the official [axe-core](https://github.com/dequelabs/axe-core) JavaScript engine bundle (`axe.min.js`), completely removing third-party wrapper dependencies like `axe-playwright-python`.
-- **Full Standard Coverage (A, AA, AAA)**: Audits against Deque's `axe-core` rule engine for WCAG 2.0, 2.1, and 2.2 across **Level A**, **Level AA**, and **Level AAA** standards.
-- **Engine Auto-Update**: Run `python wcag_scan.py --update-axe` to fetch the latest production release of `axe-core` directly from Deque Systems.
-- **Hierarchical CSV Reporting**:
-  - `wcag_compliance_report.csv`: Organized hierarchically by URL -> WCAG Standard (`WCAG A`, `WCAG AA`, `WCAG AAA`) -> Severity Impact -> Criterion. Includes failing element selectors, HTML snippets, and failure summaries.
-  - `wcag_page_compliance.csv`: Executive summary matrix indicating Pass/Fail status for Level A, Level AA, and Level AAA per URL, plus total violations and impact breakdown.
-- **JavaScript & SPA Execution**: Uses a real headless Chromium / Chrome / Edge instance via Playwright so dynamic components, single-page applications, and interactive menus are rendered accurately.
-- **Diagnostic JSON**: `wcag_results.json` contains full violation trees with exact CSS selectors, HTML snippets, failure summaries, and manual review flags.
-
-### Starter Crawler (`crawler.py`)
-- A minimal, single-file BFS crawler with politeness limits, ideal for quick tests and learning crawler fundamentals.
+### Stage 2: Dual-Engine WCAG Accessibility Scanner (`wcag_scan.py`)
+- **Dual-Engine Side-by-Side Scanning**:
+  - **Deque `axe-core`**: Injects official `axe.min.js` directly into the live page DOM.
+  - **IBM Equal Access**: Injects official IBM Equal Access `ace.js` directly into the live page DOM.
+  - Both engines audit the identical live DOM state in the same browser session.
+- **Side-by-Side Comparison Reports**:
+  - `wcag_page_comparison.csv`: Direct side-by-side page compliance comparison showing Axe violations vs. IBM violations, Level A agreement (AGREE/DIVERGE), Level AA agreement, Level AAA agreement, overall consensus, impact counts, and criteria overlap.
+  - `wcag_comparison_report.csv`: Criterion-by-criterion side-by-side analysis for each page indicating whether an issue was flagged by **Both Engines (Consensus)**, **Deque axe-core Only**, or **IBM Equal Access Only**, with rule IDs, descriptions, and sample DOM selectors/HTML snippets.
+  - `wcag_comparison_summary.csv`: Site-wide comparison metrics including overall agreement percentage, criteria overlap, and divergent rule sets.
+- **Full Standard Coverage (A, AA, AAA)**: Audits against WCAG 2.0, 2.1, and 2.2 across **Level A**, **Level AA**, and **Level AAA** standards.
+- **Standalone Individual Engine Reports**:
+  - `wcag_compliance_report.csv` / `wcag_axe_compliance_report.csv`: Organized hierarchically by URL -> WCAG Standard -> Severity Impact -> Criterion.
+  - `wcag_ibm_compliance_report.csv`: IBM Equal Access hierarchical compliance breakdown.
+  - `wcag_page_compliance.csv` / `wcag_ibm_page_compliance.csv`: Executive page matrices.
+- **Diagnostic JSON**: `wcag_results.json` and `wcag_comparison_results.json` contain complete structured results from both engines with full DOM selectors, HTML snippets, and consensus metrics.
+- **Engine Selection**: Choose between `--engine both` (default), `--engine axe`, or `--engine ibm`.
+- **Engine Auto-Update**: Run `python wcag_scan.py --update-axe` or `python wcag_scan.py --update-ibm` to refresh bundles to the latest releases.
 
 ---
 
@@ -113,10 +120,10 @@ playwright install chromium
 
 ## Step-by-Step Usage Guide
 
-### Stage 1: Crawl the Website
+### Stage 1: Crawl the Website & Auto-Scan
 
-#### Example 1: Crawl with a Page Limit (Recommended for First Run)
-Traverse the site up to 50 pages:
+#### Example 1: Crawl with Dual-Engine Scan (Recommended)
+Traverse the site up to 50 pages and automatically run both Deque axe-core and IBM Equal Access side by side:
 ```bash
 python crawl_site.py https://example.com 50
 ```
@@ -126,127 +133,70 @@ Traverse until every link on the site and all its subdomains is visited:
 ```bash
 python crawl_site.py https://example.com --unlimited
 ```
-*(Or specify `0`: `python crawl_site.py https://example.com 0`)*
 
-#### Example 3: Adjust Politeness Delay
-Add a delay between requests (default is `0.5` seconds):
+#### Example 3: Select a Specific Accessibility Engine
+Run only Axe-Core or only IBM Equal Access if desired:
 ```bash
-python crawl_site.py https://example.com 100 --delay 1.0
+python crawl_site.py https://example.com 50 --engine axe
+python crawl_site.py https://example.com 50 --engine ibm
 ```
 
-#### Example 4: Restrict to Exact Domain (Exclude Other Subdomains)
-Only crawl pages on the exact host provided (e.g. stay strictly on `blog.example.com`):
-```bash
-python crawl_site.py https://blog.example.com 100 --exact-domain
-```
+#### Example 4: Authenticated Crawling (Login-Protected Websites)
+To crawl private sections of a site (e.g., user profiles, member areas, or `/auth` routes):
 
-#### Example 5: Authenticated Crawling (Login-Protected Websites)
-
-To crawl private sections of a site (e.g., user profiles, member areas, or `/auth` routes), use one of the following methods:
-
-##### Method 1: Using Cookies from Your Regular Browser (Recommended for Protected Sites)
-Sites with aggressive anti-bot protections or Google OAuth (like `mkissa.to`) often block automated test browsers from opening sign-in popups. The simplest, 100% reliable method is to grab your session cookie from your normal browser:
-
-1. Open your regular Google Chrome browser and log into the site.
-2. Press **`F12`** to open DevTools, select the **Console** tab, and run:
-   ```javascript
-   document.cookie
-   ```
-3. Copy the returned string and pass it to the crawler with `--ignore-robots`:
+1. **Option A: Cookie String from Regular Browser (Recommended):**
    ```bash
-   python crawl_site.py https://mkissa.to/ 50 --cookie "session_token=abc123xyz..." --ignore-robots
+   python crawl_site.py https://example.com 50 --cookie "session_token=abc123xyz..." --ignore-robots
    ```
-   *(Or save the cookie string into a `cookies.json` file once, and the crawler will auto-detect and reuse it on all future runs).*
-
-##### Method 2: One-Time Interactive Browser Login (`--login`)
-Launches a real Chrome window via Playwright with automation masking:
-
-```bash
-python crawl_site.py https://example.com 100 --login
-```
-* **Interactive Terminal Prompt:** Complete your login in the browser and press **`[ENTER]`** in your terminal. If the site's anti-bot blocks OAuth popups, the prompt also allows you to simply paste your cookie string directly.
-* **Auto-Session Reuse:** Automatically saves credentials to `cookies.json` and `storage_state.json`.
-* **Future Runs:** On all future runs, you don't need `--login`; the crawler and scanner auto-detect and reuse the saved session without asking:
-  ```bash
-  python crawl_site.py https://example.com 100
-  ```
-
-##### Method 3: Custom Headers & Bearer Tokens (`--header`)
-For APIs or single-page apps using JWT or API keys:
-```bash
-python crawl_site.py https://example.com 100 --header "Authorization: Bearer <your_token>" --ignore-robots
-```
-
-> **Why `--ignore-robots`?** Websites routinely disallow `/auth/`, `/profile`, and `/dashboard` in their `robots.txt` to keep public search engines out. Passing `--ignore-robots` tells the crawler to traverse these authenticated internal routes.
->
-> **Safety Guard:** The crawler automatically detects and skips `/logout`, `/signout`, and account deletion links to prevent your session from being terminated during the crawl.
-
-#### Outputs Generated by Stage 1:
-- **`site_map.json`**: Hierarchical JSON dictionary mapping every page to its HTTP status, depth, title, parent page, internal links, and external links.
-- **`pages.csv`**: Flat spreadsheet listing all discovered pages with their internal/external link counts.
+2. **Option B: One-Time Interactive Browser Login (`--login`):**
+   ```bash
+   python crawl_site.py https://example.com 50 --login
+   ```
+   Credentials are saved to `cookies.json` and `storage_state.json` and reused automatically on all future runs.
 
 ---
 
-### Stage 2: Run WCAG Accessibility Audit
+### Stage 2: Run Standalone WCAG Accessibility Audit
 
-Once `site_map.json` has been generated, run the accessibility auditor:
+Run the side-by-side audit on an existing `site_map.json`:
 
 ```bash
+# Run both engines side by side (default)
 python wcag_scan.py
-```
-*(If you used `--login` in Stage 1, `wcag_scan.py` automatically detects and reuses `storage_state.json` to audit the authenticated pages with no flags needed).*
 
-To scan from a custom JSON file:
-```bash
-python wcag_scan.py path/to/custom_site_map.json
+# Run only Deque axe-core
+python wcag_scan.py --engine axe
+
+# Run only IBM Equal Access
+python wcag_scan.py --engine ibm
 ```
 
-#### Outputs Generated by Stage 2:
-- **`wcag_compliance_report.csv`** *(Hierarchical Detailed Report)*:
-  Every accessibility violation organized hierarchically:
-  - **Grouped by URL**
-  - **Sub-grouped by WCAG Standard**: Explicitly labeled as `WCAG A`, `WCAG AA`, or `WCAG AAA`
-  - **Sorted by Impact Severity**: `critical` -> `serious` -> `moderate` -> `minor`
-  - **Columns**: `page_url`, `page_title`, `depth`, `wcag_level` (`WCAG A`, `WCAG AA`, `WCAG AAA`), `wcag_criteria` (e.g. `1.4.1`, `1.4.3`, `1.4.6`), `impact`, `rule_id`, `instances`, `description`, `failing_selector_sample`, `failing_html_sample`, `help_url`.
-- **`wcag_page_compliance.csv`** *(Executive Page Compliance Matrix)*:
-  Summary table evaluating compliance per URL:
-  - `page_url`, `page_title`, `depth`
-  - `wcag_a_status`: `PASS` or `FAIL (N rules)`
-  - `wcag_aa_status`: `PASS` or `FAIL (N rules)`
-  - `wcag_aaa_status`: `PASS` or `FAIL (N rules)`
-  - `overall_compliance`: `WCAG AAA Compliant`, `WCAG AA Compliant`, `WCAG A Compliant`, or `Non-Compliant`
-  - `total_violations`, `critical_count`, `serious_count`, `moderate_count`, `minor_count`
-- **`wcag_failing_elements.csv`** *(Developer Remediation List)*:
-  Detailed element-level export directly mapping every failing DOM node, its target selector, HTML snippet, and error message for fast developer fixes.
-- **`wcag_summary.csv`**: Standard violation table with `wcag_level` included.
-- **`wcag_results.json`**: Complete structural JSON containing exact CSS selectors, HTML code snippets, and items needing manual review.
+---
+
+## Side-by-Side Comparison Reports & Outputs
+
+| Report File | Engine / Purpose | Description |
+| :--- | :--- | :--- |
+| **`wcag_page_comparison.csv`** | **Side-by-Side** | Executive page matrix comparing Axe vs IBM violations, Level A/AA/AAA agreements, overall consensus, impact counts, and common criteria. |
+| **`wcag_comparison_report.csv`** | **Side-by-Side** | Detailed criteria breakdown showing whether each issue was detected by Both Engines (Consensus), Axe Only, or IBM Only. |
+| **`wcag_comparison_summary.csv`** | **Side-by-Side** | Executive summary comparing total issues, agreement percentages, and divergent rule sets across the site. |
+| **`wcag_page_compliance.csv`** | Deque axe-core | Page-level matrix indicating Pass/Fail status for Level A, AA, AAA. |
+| **`wcag_compliance_report.csv`** | Deque axe-core | Hierarchical violation breakdown organized by URL -> WCAG Level -> Impact. |
+| **`wcag_ibm_page_compliance.csv`** | IBM Equal Access | Page-level matrix for IBM Equal Access rules. |
+| **`wcag_ibm_compliance_report.csv`** | IBM Equal Access | Hierarchical breakdown for IBM Equal Access rules. |
+| **`wcag_results.json`** | **Unified Dual-Engine** | Complete structured JSON with engine metadata, DOM selectors, HTML snippets, and comparison metrics. |
+| **`wcag_comparison_results.json`** | **Unified Dual-Engine** | Dedicated comparison JSON payload. |
 
 ---
 
 ## Persistent Database Storage & CSV Downloads (`database.py`)
 
-Inspired by the top open-source web crawlers (**Scrapy**, **PySpider**, **Crawley**, and **Apache Nutch**), all audit runs, page metrics, link graphs, and WCAG violation records are stored in a relational **SQLite database** (`audit_database.db`).
-
-### Key Open-Source Crawler Enhancements Integrated:
-1. **Scrapy & Colly Auto-Throttle & Retry Engine**:
-   - Automatic retries with exponential backoff on HTTP `429` (Too Many Requests), `500`, `502`, `503`, and `504` server errors.
-   - Respects server `Retry-After` headers and measures live page latency in milliseconds (`response_time_ms`).
-2. **Apache Nutch Content Hash Deduplication**:
-   - Generates SHA-256 hashes of page HTML bodies to detect duplicate or mirrored content across different URLs.
-3. **PySpider & Crawley Direct Relational Persistence**:
-   - Real-time ingestion: Every page and violation is written immediately to SQLite so interrupted or long-running crawls never lose data.
-
-### Database Tables:
-- **`crawl_runs`**: High-level run history, timestamps, totals, and overall compliance grades.
-- **`crawled_pages`**: URLs, HTTP status codes, response times, content hashes, depth, and A/AA/AAA pass/fail status.
-- **`page_links`**: Complete directional link graph (source URL -> target URL, internal vs. external).
-- **`wcag_violations`**: Every failing criterion categorized by `WCAG A`, `WCAG AA`, and `WCAG AAA` with impact severities.
-- **`wcag_element_nodes`**: Exact DOM target selectors and failing HTML snippets for developer remediation.
+All audit runs, page metrics, link graphs, dual-engine violations, and comparison matrices are recorded in an SQLite database (`audit_database.db`).
 
 ### Database CLI Commands
 
 #### 1. Export Audit Data to Downloadable CSV Files Anytime
-Export the latest audit run to fresh CSV files without re-crawling:
+Export the latest audit run to fresh CSV files (including side-by-side comparison tables) without re-crawling:
 ```bash
 python database.py --export-csv
 ```
@@ -254,7 +204,7 @@ python database.py --export-csv
 
 To export a specific historical run:
 ```bash
-python database.py --export-csv --run-id run_20261027_194348
+python database.py --export-csv --run-id <run_id>
 ```
 
 #### 2. Display Executive Run Summary
@@ -271,29 +221,17 @@ python database.py --list-runs
 
 ---
 
-## Using the Minimal Starter Crawler (`crawler.py`)
-
-For a lightweight single-domain crawl:
-```bash
-python crawler.py https://example.com 25
-```
-
----
-
 ## Automated vs. Manual Testing Considerations
 
-Automated tools catch approximately 30% to 50% of WCAG issues. They reliably detect:
-- Missing image alt attributes (`wcag111`)
-- Insufficient text color contrast ratios (`wcag143`)
-- Missing or malformed form inputs & labels (`wcag412`)
-- Incorrect ARIA roles, states, and attributes
-- Empty links and buttons
+Automated tools catch approximately 30% to 50% of WCAG issues. Running **Deque axe-core and IBM Equal Access side by side maximizes coverage**:
+- Issues flagged by **both engines** provide high-confidence, actionable violations.
+- Issues flagged by **one engine exclusively** surface unique edge cases (e.g. landmark coverage, advanced ARIA checks, or nuanced color contrast calculations).
 
 **Items Requiring Manual Verification:**
 - Whether image alternative text is semantically meaningful.
 - Keyboard navigation order and focus traps.
 - Screen reader audio accuracy.
-- Items tagged in `wcag_results.json` under `"needs_manual_review"`.
+- Items tagged in `wcag_results.json` under `"needs_manual_review"` or IBM Equal Access `"potential_issues"`.
 
 ---
 

@@ -292,6 +292,8 @@ def extract_base_domain(host):
     if host.startswith("www."):
         host = host[4:]
     parts = host.split(".")
+    if all(p.isdigit() for p in parts):
+        return host
     if len(parts) >= 3:
         last_two = f"{parts[-2]}.{parts[-1]}"
         if last_two in TWO_PART_TLDS and len(parts) >= 3:
@@ -390,7 +392,14 @@ def crawl(
     cookies_file=None,
     custom_headers=None,
     db_path=DEFAULT_DB_PATH,
+    run_id=None,
+    batch_id=None,
+    report_dir=None,
+    on_progress=None,
+    cancel_event=None,
 ):
+    if not start_url.startswith(("http://", "https://")):
+        start_url = "https://" + start_url
     start_url = normalize(start_url)
     parsed_start = urlparse(start_url)
     raw_host = parsed_start.netloc.lower()
@@ -400,12 +409,34 @@ def crawl(
     else:
         base_domain = raw_host[4:] if raw_host.startswith("www.") else raw_host
 
-    run_id = None
-    try:
-        run_id = db_start_run(start_url, base_domain, db_path=db_path)
-        print(f"[*] Initialized database audit run: {run_id} ({db_path})")
-    except Exception as dbe:
-        print(f"[!] Warning: database init failed: {dbe}")
+    def emit(msg, **extra):
+        if on_progress:
+            try:
+                on_progress({"message": msg, **extra})
+            except Exception:
+                pass
+
+    if not run_id:
+        try:
+            run_id = db_start_run(
+                start_url,
+                base_domain,
+                db_path=db_path,
+                batch_id=batch_id,
+                report_dir=report_dir,
+                status="crawling",
+            )
+            print(f"[*] Initialized database audit run: {run_id} ({db_path})")
+        except Exception as dbe:
+            print(f"[!] Warning: database init failed: {dbe}")
+    else:
+        try:
+            from database import update_run_status
+            update_run_status(run_id, "crawling", report_dir=report_dir, db_path=db_path)
+        except Exception:
+            pass
+
+    emit(f"Starting crawl at {start_url}", stage="crawling", run_id=run_id, pages_crawled=0, queued=1)
 
     print(f"[*] Starting crawl at: {start_url}")
     print(f"[*] Target domain: {base_domain} (include subdomains: {include_subdomains})")
@@ -446,6 +477,11 @@ def crawl(
     pages = {}
 
     while queue:
+        if cancel_event and cancel_event.is_set():
+            print("\n[!] Crawl cancelled by user.")
+            emit("Crawl cancelled by user.", stage="cancelled", pages_crawled=len(pages), queued=len(queue))
+            break
+
         if max_pages and max_pages > 0 and len(pages) >= max_pages:
             print(f"\n[!] Reached page limit ({max_pages}). Stopping crawl.")
             break
@@ -557,13 +593,24 @@ def crawl(
                 pass
 
         print(f"[{len(pages)}] (depth {depth}, queued {len(queue)}, {resp_time_ms}ms) {resp.status_code} {url}")
+        emit(
+            f"[{len(pages)}] {resp.status_code} {url} ({resp_time_ms}ms)",
+            stage="crawling",
+            pages_crawled=len(pages),
+            queued=len(queue),
+            current_url=url,
+            http_status=resp.status_code,
+        )
         time.sleep(delay)
 
     return pages, run_id
 
 
-def save(pages):
-    with open("site_map.json", "w", encoding="utf-8") as f:
+def save(pages, output_dir="."):
+    os.makedirs(output_dir, exist_ok=True)
+    sitemap_path = os.path.join(output_dir, "site_map.json")
+    pages_csv_path = os.path.join(output_dir, "pages.csv")
+    with open(sitemap_path, "w", encoding="utf-8") as f:
         json.dump(pages, f, indent=2, ensure_ascii=False)
 
     def write_pages_csv(f):
@@ -576,12 +623,14 @@ def save(pages):
             ])
 
     try:
-        with open("pages.csv", "w", newline="", encoding="utf-8") as f:
+        with open(pages_csv_path, "w", newline="", encoding="utf-8") as f:
             write_pages_csv(f)
     except PermissionError:
-        print("[!] Warning: 'pages.csv' is open in another program (e.g., Excel). Saving to 'pages_latest.csv'.")
-        with open("pages_latest.csv", "w", newline="", encoding="utf-8") as f:
+        fallback_csv = os.path.join(output_dir, "pages_latest.csv")
+        print(f"[!] Warning: '{pages_csv_path}' is open in another program (e.g., Excel). Saving to '{fallback_csv}'.")
+        with open(fallback_csv, "w", newline="", encoding="utf-8") as f:
             write_pages_csv(f)
+    return sitemap_path, pages_csv_path
 
 
 def parse_args():

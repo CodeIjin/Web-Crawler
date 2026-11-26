@@ -4,6 +4,7 @@ venv/
 env/
 ENV/
 equal-access/
+frontend/node_modules/
 
 # Python cache & artifacts
 __pycache__/
@@ -22,8 +23,13 @@ storage_state.json
 
 # Database files
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
+
+# Per-URL generated audit reports
+reports/
 
 # Temporary lock fallbacks
 *_latest.csv

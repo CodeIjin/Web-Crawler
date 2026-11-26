@@ -85,6 +85,29 @@ A robust, two-stage Python pipeline that crawls an entire website (including all
 
 ## Quick Start & Installation
 
+### Web UI, Visual Analytics & Console CLI (`server.py` / `cli.py`)
+
+Launch the interactive browser dashboard for single-URL audits, simultaneous multi-website CSV uploads, live process logs, and post-scan visual charts:
+
+```bash
+python server.py --open
+```
+
+Then open `http://127.0.0.1:8000` in your browser:
+- **Scan & Monitor**: Run a single website URL or upload a CSV file of multiple website URLs to crawl and WCAG-audit simultaneously (with Deque axe-core and IBM Equal Access), generating separate HTML, CSV, JSON, and ZIP reports per URL under `reports/<run_id>/`.
+- **Visual Analytics**: View post-scan completion donuts, compliance tier distribution, per-website pages vs. violations comparison charts, severity & WCAG level breakdowns, top failing rules, and latency charts.
+- **Console & Commands**: Execute console commands directly in the built-in terminal (`single`, `multi`, `list-runs`, `summary`, `help`), filter live simultaneous worker logs, or copy terminal commands.
+
+You can also run single-URL and simultaneous multi-website CSV audits directly from the terminal via `cli.py`:
+```bash
+python cli.py single https://example.com --max-pages 25
+python cli.py batch websites.csv --concurrency 6 --max-pages 15
+python cli.py multi https://example.com https://quotes.toscrape.com --concurrency 2
+python cli.py list
+```
+
+---
+
 ### 1. Prerequisites
 - Python 3.10+ (compatible with Python 3.11, 3.12, 3.13, 3.14)
 - Git

@@ -390,10 +390,15 @@ def run_scan(
     tags=None,
     engine="both",
     ibm_policies=None,
-    headless=True
+    headless=True,
+    output_dir=None,
+    pages_data=None,
+    on_progress=None,
+    cancel_event=None,
+    final_status="completed",
 ):
     """
-    Main runner: iterates through pages discovered in sitemap_path, executes
+    Main runner: iterates through pages discovered in sitemap_path (or pages_data), executes
     Deque axe-core and/or IBM Equal Access side-by-side, classifies violations
     against WCAG standards, records to SQLite database, and outputs side-by-side
     comparison and individual compliance reports.
@@ -403,7 +408,18 @@ def run_scan(
     if ibm_policies is None:
         ibm_policies = DEFAULT_IBM_POLICIES
 
-    pages_data = load_sitemap_data(sitemap_path)
+    out_dir = output_dir or "."
+    os.makedirs(out_dir, exist_ok=True)
+
+    def emit(msg, **extra):
+        if on_progress:
+            try:
+                on_progress({"message": msg, **extra})
+            except Exception:
+                pass
+
+    if pages_data is None:
+        pages_data = load_sitemap_data(sitemap_path)
     target_pages = [
         (url, meta) for url, meta in pages_data.items()
         if meta.get("status") == 200 and meta.get("title") is not None
@@ -411,13 +427,32 @@ def run_scan(
 
     if not target_pages:
         print("[!] No crawled pages with HTTP 200 found to scan.")
-        return
+        emit("No crawled HTML pages with HTTP 200 found to scan.", stage="scanning", pages_scanned=0, total_to_scan=0)
+        if run_id:
+            try:
+                finish_run(run_id, db_path=db_path)
+            except Exception:
+                pass
+        return {
+            "mode": engine,
+            "total_pages_scanned": 0,
+            "axe_total_issues": 0,
+            "ibm_total_issues": 0,
+            "pages": {},
+        }
 
     if not run_id:
         try:
             run_id = get_latest_run_id(db_path)
         except Exception:
             run_id = None
+
+    if run_id:
+        try:
+            from database import update_run_status
+            update_run_status(run_id, "scanning", report_dir=output_dir, db_path=db_path)
+        except Exception:
+            pass
 
     # Load engine scripts according to requested mode
     axe_script = None
@@ -427,6 +462,13 @@ def run_scan(
         axe_script = get_axe_script()
     if engine in ("both", "ibm"):
         ibm_script = get_ibm_script()
+
+    emit(
+        f"Starting dual-engine WCAG scan ({engine}) across {len(target_pages)} pages",
+        stage="scanning",
+        pages_scanned=0,
+        total_to_scan=len(target_pages),
+    )
 
     print(f"[*] Starting WCAG compliance scan across {len(target_pages)} pages.")
     if engine == "both":
@@ -484,454 +526,475 @@ def run_scan(
 
         page = context.new_page()
 
-        for i, (url, meta) in enumerate(target_pages, 1):
-            title = meta.get("title", "")
-            depth = meta.get("depth", 0)
-            print(f"[{i}/{len(target_pages)}] Scanning (depth {depth}): {url}")
+        try:
+            for i, (url, meta) in enumerate(target_pages, 1):
+                if cancel_event and cancel_event.is_set():
+                    print("\n[!] WCAG scan cancelled by user.")
+                    emit("WCAG scan cancelled by user.", stage="cancelled", pages_scanned=i - 1, total_to_scan=len(target_pages))
+                    break
+                title = meta.get("title", "")
+                depth = meta.get("depth", 0)
+                print(f"[{i}/{len(target_pages)}] Scanning (depth {depth}): {url}")
+                emit(
+                    f"[{i}/{len(target_pages)}] Scanning {url} ({engine})",
+                    stage="scanning",
+                    pages_scanned=i - 1,
+                    total_to_scan=len(target_pages),
+                    current_url=url,
+                )
 
-            axe_raw = None
-            ibm_raw = None
-            scan_error = None
+                axe_raw = None
+                ibm_raw = None
+                scan_error = None
 
-            try:
-                page.goto(url, wait_until="load", timeout=30000)
-                if axe_script:
-                    axe_raw = execute_axe_core(page, axe_script, tags=tags)
-                    active_axe_version = axe_raw.get("axe_version", active_axe_version)
-                if ibm_script:
-                    ibm_raw = execute_ibm_equal_access(page, ibm_script, policies=ibm_policies)
-                    active_ibm_version = ibm_raw.get("ibm_version", active_ibm_version)
-            except Exception as e:
-                scan_error = str(e)
-                print(f"  [Error scanning {url}]: {scan_error}")
+                try:
+                    page.goto(url, wait_until="load", timeout=30000)
+                    if axe_script:
+                        axe_raw = execute_axe_core(page, axe_script, tags=tags)
+                        active_axe_version = axe_raw.get("axe_version", active_axe_version)
+                    if ibm_script:
+                        ibm_raw = execute_ibm_equal_access(page, ibm_script, policies=ibm_policies)
+                        active_ibm_version = ibm_raw.get("ibm_version", active_ibm_version)
+                except Exception as e:
+                    scan_error = str(e)
+                    print(f"  [Error scanning {url}]: {scan_error}")
 
-            # ------------------------------------------------------------------
-            # 1. Process Axe-Core Results
-            # ------------------------------------------------------------------
-            axe_page_rows = []
-            axe_compliance_str = "N/A"
-            axe_level_counts = {"WCAG A": 0, "WCAG AA": 0, "WCAG AAA": 0, "Best Practice": 0}
-            axe_impact_counts = {"critical": 0, "serious": 0, "moderate": 0, "minor": 0}
-            axe_violations = []
+                # ------------------------------------------------------------------
+                # 1. Process Axe-Core Results
+                # ------------------------------------------------------------------
+                axe_page_rows = []
+                axe_compliance_str = "N/A"
+                axe_level_counts = {"WCAG A": 0, "WCAG AA": 0, "WCAG AAA": 0, "Best Practice": 0}
+                axe_impact_counts = {"critical": 0, "serious": 0, "moderate": 0, "minor": 0}
+                axe_violations = []
 
-            if axe_raw and not scan_error:
-                axe_violations = axe_raw.get("violations", [])
-                for v in axe_violations:
-                    level = classify_wcag_level(v.get("tags", []))
-                    criteria = format_wcag_criteria(v.get("tags", []))
-                    impact = v.get("impact", "moderate")
-                    nodes = v.get("nodes", [])
+                if axe_raw and not scan_error:
+                    axe_violations = axe_raw.get("violations", [])
+                    for v in axe_violations:
+                        level = classify_wcag_level(v.get("tags", []))
+                        criteria = format_wcag_criteria(v.get("tags", []))
+                        impact = v.get("impact", "moderate")
+                        nodes = v.get("nodes", [])
 
-                    axe_level_counts[level] = axe_level_counts.get(level, 0) + 1
-                    if impact in axe_impact_counts:
-                        axe_impact_counts[impact] += 1
+                        axe_level_counts[level] = axe_level_counts.get(level, 0) + 1
+                        if impact in axe_impact_counts:
+                            axe_impact_counts[impact] += 1
 
-                    sample_selector = " ".join(nodes[0].get("target", [])) if nodes else ""
-                    sample_html = (nodes[0].get("html") or "").replace("\n", " ").strip()[:150] if nodes else ""
-                    failure_summary = (nodes[0].get("failureSummary") or "").replace("\n", " ").strip()[:200] if nodes else ""
+                        sample_selector = " ".join(nodes[0].get("target", [])) if nodes else ""
+                        sample_html = (nodes[0].get("html") or "").replace("\n", " ").strip()[:150] if nodes else ""
+                        failure_summary = (nodes[0].get("failureSummary") or "").replace("\n", " ").strip()[:200] if nodes else ""
 
-                    row = {
-                        "page_url": url,
-                        "page_title": title,
-                        "depth": depth,
-                        "wcag_level": level,
-                        "wcag_criteria": criteria,
-                        "impact": impact,
-                        "rule_id": v.get("id", ""),
-                        "instances": len(nodes),
-                        "description": v.get("help", ""),
-                        "failing_selector_sample": sample_selector,
-                        "failing_html_sample": sample_html,
-                        "failure_summary": failure_summary,
-                        "help_url": v.get("helpUrl", ""),
-                        "engine": "axe-core"
-                    }
-                    axe_page_rows.append(row)
-                    axe_detailed_rows.append(row)
-
-                a_fail = axe_level_counts["WCAG A"] > 0
-                aa_fail = axe_level_counts["WCAG AA"] > 0
-                aaa_fail = axe_level_counts["WCAG AAA"] > 0
-
-                if not (a_fail or aa_fail or aaa_fail):
-                    axe_compliance_str = "WCAG AAA Compliant (Full Pass)"
-                elif not (a_fail or aa_fail) and aaa_fail:
-                    axe_compliance_str = "WCAG AA Compliant (Failed AAA)"
-                elif not a_fail and aa_fail:
-                    axe_compliance_str = "WCAG A Compliant (Failed AA & AAA)"
-                else:
-                    axe_compliance_str = "Non-Compliant (Failed Level A Baseline)"
-
-                axe_page_summary_rows.append({
-                    "page_url": url,
-                    "page_title": title,
-                    "depth": depth,
-                    "wcag_a_status": "PASS" if not a_fail else f"FAIL ({axe_level_counts['WCAG A']} rules)",
-                    "wcag_aa_status": "PASS" if not aa_fail else f"FAIL ({axe_level_counts['WCAG AA']} rules)",
-                    "wcag_aaa_status": "PASS" if not aaa_fail else f"FAIL ({axe_level_counts['WCAG AAA']} rules)",
-                    "overall_compliance": axe_compliance_str,
-                    "total_violations": len(axe_violations),
-                    "critical_count": axe_impact_counts["critical"],
-                    "serious_count": axe_impact_counts["serious"],
-                    "moderate_count": axe_impact_counts["moderate"],
-                    "minor_count": axe_impact_counts["minor"],
-                })
-
-                if run_id:
-                    try:
-                        record_wcag_page_results(
-                            run_id=run_id,
-                            url=url,
-                            title=title,
-                            depth=depth,
-                            compliance_summary={
-                                "level_a": "PASS" if not a_fail else "FAIL",
-                                "level_aa": "PASS" if not aa_fail else "FAIL",
-                                "level_aaa": "PASS" if not aaa_fail else "FAIL",
-                                "overall": axe_compliance_str,
-                            },
-                            violations=axe_violations,
-                            engine="axe-core",
-                            db_path=db_path
-                        )
-                    except Exception as dbe:
-                        print(f"  [!] Note: could not write axe results to database: {dbe}")
-
-            elif scan_error:
-                axe_page_summary_rows.append({
-                    "page_url": url,
-                    "page_title": title,
-                    "depth": depth,
-                    "wcag_a_status": "ERROR",
-                    "wcag_aa_status": "ERROR",
-                    "wcag_aaa_status": "ERROR",
-                    "overall_compliance": f"Scan Error: {scan_error}",
-                    "total_violations": 0,
-                    "critical_count": 0,
-                    "serious_count": 0,
-                    "moderate_count": 0,
-                    "minor_count": 0,
-                })
-
-            # ------------------------------------------------------------------
-            # 2. Process IBM Equal Access Results
-            # ------------------------------------------------------------------
-            ibm_page_rows = []
-            ibm_compliance_str = "N/A"
-            ibm_level_counts = {"WCAG A": 0, "WCAG AA": 0, "WCAG AAA": 0, "Best Practice": 0}
-            ibm_impact_counts = {"violation": 0, "potential": 0, "recommendation": 0, "manual": 0}
-            ibm_grouped_violations = {}
-
-            if ibm_raw and not scan_error:
-                raw_items = ibm_raw.get("results", [])
-                rule_map = ibm_raw.get("ruleMap", {})
-
-                # Filter and group violations and recommendations by ruleId
-                for item in raw_items:
-                    val = item.get("value", ["", ""])
-                    val_type = val[0]   # VIOLATION / RECOMMENDATION / INFORMATION
-                    val_status = val[1] # FAIL / POTENTIAL / PASS / MANUAL
-
-                    if val_status == "PASS":
-                        continue
-                    elif val_status == "POTENTIAL":
-                        ibm_impact_counts["potential"] += 1
-                        continue
-                    elif val_status == "MANUAL":
-                        ibm_impact_counts["manual"] += 1
-                        continue
-                    elif val_status == "FAIL":
-                        if val_type == "VIOLATION":
-                            ibm_impact_counts["violation"] += 1
-                        elif val_type == "RECOMMENDATION":
-                            ibm_impact_counts["recommendation"] += 1
-                            continue
-                        else:
-                            continue
-
-                    rid = item.get("ruleId", "")
-                    if rid not in ibm_grouped_violations:
-                        meta = rule_map.get(rid, {})
-                        ibm_grouped_violations[rid] = {
-                            "rule_id": rid,
-                            "wcag_level": meta.get("wcagLevel", "WCAG A"),
-                            "wcag_criteria": meta.get("criteria", "N/A"),
-                            "checkpoint_name": meta.get("checkpointName", ""),
-                            "description": item.get("message", "") or meta.get("summary", ""),
-                            "help_url": f"https://ibma.github.io/equal-access/rules/v4/help/{rid}.html",
-                            "nodes": []
+                        row = {
+                            "page_url": url,
+                            "page_title": title,
+                            "depth": depth,
+                            "wcag_level": level,
+                            "wcag_criteria": criteria,
+                            "impact": impact,
+                            "rule_id": v.get("id", ""),
+                            "instances": len(nodes),
+                            "description": v.get("help", ""),
+                            "failing_selector_sample": sample_selector,
+                            "failing_html_sample": sample_html,
+                            "failure_summary": failure_summary,
+                            "help_url": v.get("helpUrl", ""),
+                            "engine": "axe-core"
                         }
+                        axe_page_rows.append(row)
+                        axe_detailed_rows.append(row)
 
-                    node_dom = item.get("path", {}).get("dom", "")
-                    node_html = (item.get("snippet") or "").replace("\n", " ").strip()
-                    ibm_grouped_violations[rid]["nodes"].append({
-                        "target": [node_dom],
-                        "html": node_html,
-                        "failureSummary": item.get("message", "")
-                    })
+                    a_fail = axe_level_counts["WCAG A"] > 0
+                    aa_fail = axe_level_counts["WCAG AA"] > 0
+                    aaa_fail = axe_level_counts["WCAG AAA"] > 0
 
-                for rid, gv in ibm_grouped_violations.items():
-                    lvl = gv["wcag_level"]
-                    ibm_level_counts[lvl] = ibm_level_counts.get(lvl, 0) + 1
-
-                    # Map impact severity for parity with axe-core
-                    if lvl == "WCAG A":
-                        impact = "critical"
-                    elif lvl == "WCAG AA":
-                        impact = "serious"
-                    elif lvl == "WCAG AAA":
-                        impact = "moderate"
+                    if not (a_fail or aa_fail or aaa_fail):
+                        axe_compliance_str = "WCAG AAA Compliant (Full Pass)"
+                    elif not (a_fail or aa_fail) and aaa_fail:
+                        axe_compliance_str = "WCAG AA Compliant (Failed AAA)"
+                    elif not a_fail and aa_fail:
+                        axe_compliance_str = "WCAG A Compliant (Failed AA & AAA)"
                     else:
-                        impact = "minor"
+                        axe_compliance_str = "Non-Compliant (Failed Level A Baseline)"
 
-                    sample_sel = gv["nodes"][0]["target"][0] if gv["nodes"] else ""
-                    sample_snip = gv["nodes"][0]["html"][:150] if gv["nodes"] else ""
-                    fail_summary = gv["nodes"][0]["failureSummary"][:200] if gv["nodes"] else ""
-
-                    row = {
+                    axe_page_summary_rows.append({
                         "page_url": url,
                         "page_title": title,
                         "depth": depth,
-                        "wcag_level": lvl,
-                        "wcag_criteria": gv["wcag_criteria"],
-                        "impact": impact,
-                        "rule_id": rid,
-                        "instances": len(gv["nodes"]),
-                        "description": gv["description"],
-                        "failing_selector_sample": sample_sel,
-                        "failing_html_sample": sample_snip,
-                        "failure_summary": fail_summary,
-                        "help_url": gv["help_url"],
-                        "engine": "ibm-equal-access"
+                        "wcag_a_status": "PASS" if not a_fail else f"FAIL ({axe_level_counts['WCAG A']} rules)",
+                        "wcag_aa_status": "PASS" if not aa_fail else f"FAIL ({axe_level_counts['WCAG AA']} rules)",
+                        "wcag_aaa_status": "PASS" if not aaa_fail else f"FAIL ({axe_level_counts['WCAG AAA']} rules)",
+                        "overall_compliance": axe_compliance_str,
+                        "total_violations": len(axe_violations),
+                        "critical_count": axe_impact_counts["critical"],
+                        "serious_count": axe_impact_counts["serious"],
+                        "moderate_count": axe_impact_counts["moderate"],
+                        "minor_count": axe_impact_counts["minor"],
+                    })
+
+                    if run_id:
+                        try:
+                            record_wcag_page_results(
+                                run_id=run_id,
+                                url=url,
+                                title=title,
+                                depth=depth,
+                                compliance_summary={
+                                    "level_a": "PASS" if not a_fail else "FAIL",
+                                    "level_aa": "PASS" if not aa_fail else "FAIL",
+                                    "level_aaa": "PASS" if not aaa_fail else "FAIL",
+                                    "overall": axe_compliance_str,
+                                },
+                                violations=axe_violations,
+                                engine="axe-core",
+                                db_path=db_path
+                            )
+                        except Exception as dbe:
+                            print(f"  [!] Note: could not write axe results to database: {dbe}")
+
+                elif scan_error:
+                    axe_page_summary_rows.append({
+                        "page_url": url,
+                        "page_title": title,
+                        "depth": depth,
+                        "wcag_a_status": "ERROR",
+                        "wcag_aa_status": "ERROR",
+                        "wcag_aaa_status": "ERROR",
+                        "overall_compliance": f"Scan Error: {scan_error}",
+                        "total_violations": 0,
+                        "critical_count": 0,
+                        "serious_count": 0,
+                        "moderate_count": 0,
+                        "minor_count": 0,
+                    })
+
+                # ------------------------------------------------------------------
+                # 2. Process IBM Equal Access Results
+                # ------------------------------------------------------------------
+                ibm_page_rows = []
+                ibm_compliance_str = "N/A"
+                ibm_level_counts = {"WCAG A": 0, "WCAG AA": 0, "WCAG AAA": 0, "Best Practice": 0}
+                ibm_impact_counts = {"violation": 0, "potential": 0, "recommendation": 0, "manual": 0}
+                ibm_grouped_violations = {}
+
+                if ibm_raw and not scan_error:
+                    raw_items = ibm_raw.get("results", [])
+                    rule_map = ibm_raw.get("ruleMap", {})
+
+                    # Filter and group violations and recommendations by ruleId
+                    for item in raw_items:
+                        val = item.get("value", ["", ""])
+                        val_type = val[0]   # VIOLATION / RECOMMENDATION / INFORMATION
+                        val_status = val[1] # FAIL / POTENTIAL / PASS / MANUAL
+
+                        if val_status == "PASS":
+                            continue
+                        elif val_status == "POTENTIAL":
+                            ibm_impact_counts["potential"] += 1
+                            continue
+                        elif val_status == "MANUAL":
+                            ibm_impact_counts["manual"] += 1
+                            continue
+                        elif val_status == "FAIL":
+                            if val_type == "VIOLATION":
+                                ibm_impact_counts["violation"] += 1
+                            elif val_type == "RECOMMENDATION":
+                                ibm_impact_counts["recommendation"] += 1
+                                continue
+                            else:
+                                continue
+
+                        rid = item.get("ruleId", "")
+                        if rid not in ibm_grouped_violations:
+                            meta = rule_map.get(rid, {})
+                            ibm_grouped_violations[rid] = {
+                                "rule_id": rid,
+                                "wcag_level": meta.get("wcagLevel", "WCAG A"),
+                                "wcag_criteria": meta.get("criteria", "N/A"),
+                                "checkpoint_name": meta.get("checkpointName", ""),
+                                "description": item.get("message", "") or meta.get("summary", ""),
+                                "help_url": f"https://ibma.github.io/equal-access/rules/v4/help/{rid}.html",
+                                "nodes": []
+                            }
+
+                        node_dom = item.get("path", {}).get("dom", "")
+                        node_html = (item.get("snippet") or "").replace("\n", " ").strip()
+                        ibm_grouped_violations[rid]["nodes"].append({
+                            "target": [node_dom],
+                            "html": node_html,
+                            "failureSummary": item.get("message", "")
+                        })
+
+                    for rid, gv in ibm_grouped_violations.items():
+                        lvl = gv["wcag_level"]
+                        ibm_level_counts[lvl] = ibm_level_counts.get(lvl, 0) + 1
+
+                        # Map impact severity for parity with axe-core
+                        if lvl == "WCAG A":
+                            impact = "critical"
+                        elif lvl == "WCAG AA":
+                            impact = "serious"
+                        elif lvl == "WCAG AAA":
+                            impact = "moderate"
+                        else:
+                            impact = "minor"
+
+                        sample_sel = gv["nodes"][0]["target"][0] if gv["nodes"] else ""
+                        sample_snip = gv["nodes"][0]["html"][:150] if gv["nodes"] else ""
+                        fail_summary = gv["nodes"][0]["failureSummary"][:200] if gv["nodes"] else ""
+
+                        row = {
+                            "page_url": url,
+                            "page_title": title,
+                            "depth": depth,
+                            "wcag_level": lvl,
+                            "wcag_criteria": gv["wcag_criteria"],
+                            "impact": impact,
+                            "rule_id": rid,
+                            "instances": len(gv["nodes"]),
+                            "description": gv["description"],
+                            "failing_selector_sample": sample_sel,
+                            "failing_html_sample": sample_snip,
+                            "failure_summary": fail_summary,
+                            "help_url": gv["help_url"],
+                            "engine": "ibm-equal-access"
+                        }
+                        ibm_page_rows.append(row)
+                        ibm_detailed_rows.append(row)
+
+                    ibm_a_fail = ibm_level_counts["WCAG A"] > 0
+                    ibm_aa_fail = ibm_level_counts["WCAG AA"] > 0
+                    ibm_aaa_fail = ibm_level_counts["WCAG AAA"] > 0
+
+                    if not (ibm_a_fail or ibm_aa_fail or ibm_aaa_fail):
+                        ibm_compliance_str = "WCAG AAA Compliant (Full Pass)"
+                    elif not (ibm_a_fail or ibm_aa_fail) and ibm_aaa_fail:
+                        ibm_compliance_str = "WCAG AA Compliant (Failed AAA)"
+                    elif not ibm_a_fail and ibm_aa_fail:
+                        ibm_compliance_str = "WCAG A Compliant (Failed AA & AAA)"
+                    else:
+                        ibm_compliance_str = "Non-Compliant (Failed Level A Baseline)"
+
+                    ibm_page_summary_rows.append({
+                        "page_url": url,
+                        "page_title": title,
+                        "depth": depth,
+                        "wcag_a_status": "PASS" if not ibm_a_fail else f"FAIL ({ibm_level_counts['WCAG A']} rules)",
+                        "wcag_aa_status": "PASS" if not ibm_aa_fail else f"FAIL ({ibm_level_counts['WCAG AA']} rules)",
+                        "wcag_aaa_status": "PASS" if not ibm_aaa_fail else f"FAIL ({ibm_level_counts['WCAG AAA']} rules)",
+                        "overall_compliance": ibm_compliance_str,
+                        "total_violations": len(ibm_grouped_violations),
+                        "violation_count": ibm_impact_counts["violation"],
+                        "potential_count": ibm_impact_counts["potential"],
+                        "recommendation_count": ibm_impact_counts["recommendation"],
+                        "manual_count": ibm_impact_counts["manual"],
+                    })
+
+                    if run_id:
+                        try:
+                            record_wcag_page_results(
+                                run_id=run_id,
+                                url=url,
+                                title=title,
+                                depth=depth,
+                                compliance_summary={
+                                    "level_a": "PASS" if not ibm_a_fail else "FAIL",
+                                    "level_aa": "PASS" if not ibm_aa_fail else "FAIL",
+                                    "level_aaa": "PASS" if not ibm_aaa_fail else "FAIL",
+                                    "overall": ibm_compliance_str,
+                                },
+                                violations=list(ibm_grouped_violations.values()),
+                                engine="ibm-equal-access",
+                                db_path=db_path
+                            )
+                        except Exception as dbe:
+                            print(f"  [!] Note: could not write IBM results to database: {dbe}")
+
+                elif scan_error:
+                    ibm_page_summary_rows.append({
+                        "page_url": url,
+                        "page_title": title,
+                        "depth": depth,
+                        "wcag_a_status": "ERROR",
+                        "wcag_aa_status": "ERROR",
+                        "wcag_aaa_status": "ERROR",
+                        "overall_compliance": f"Scan Error: {scan_error}",
+                        "total_violations": 0,
+                        "violation_count": 0,
+                        "potential_count": 0,
+                        "recommendation_count": 0,
+                        "manual_count": 0,
+                    })
+
+                # ------------------------------------------------------------------
+                # 3. Build Side-by-Side Comparison for this Page
+                # ------------------------------------------------------------------
+                if engine == "both" and not scan_error:
+                    axe_tot = len(axe_violations)
+                    ibm_tot = len(ibm_grouped_violations)
+
+                    axe_a_pass = axe_level_counts["WCAG A"] == 0
+                    ibm_a_pass = ibm_level_counts["WCAG A"] == 0
+                    a_agree = "AGREE" if (axe_a_pass == ibm_a_pass) else "DIVERGE"
+
+                    axe_aa_pass = axe_level_counts["WCAG AA"] == 0
+                    ibm_aa_pass = ibm_level_counts["WCAG AA"] == 0
+                    aa_agree = "AGREE" if (axe_aa_pass == ibm_aa_pass) else "DIVERGE"
+
+                    axe_aaa_pass = axe_level_counts["WCAG AAA"] == 0
+                    ibm_aaa_pass = ibm_level_counts["WCAG AAA"] == 0
+                    aaa_agree = "AGREE" if (axe_aaa_pass == ibm_aaa_pass) else "DIVERGE"
+
+                    overall_agree = "AGREE" if (a_agree == "AGREE" and aa_agree == "AGREE") else "DIVERGE"
+
+                    # Criteria sets comparison
+                    axe_crit_set = set()
+                    for r in axe_page_rows:
+                        if r["wcag_criteria"] and r["wcag_criteria"] != "N/A":
+                            for c in r["wcag_criteria"].split(","):
+                                axe_crit_set.add(c.strip())
+
+                    ibm_crit_set = set()
+                    for r in ibm_page_rows:
+                        if r["wcag_criteria"] and r["wcag_criteria"] != "N/A":
+                            for c in r["wcag_criteria"].split(","):
+                                ibm_crit_set.add(c.strip())
+
+                    common_crit = sorted(list(axe_crit_set & ibm_crit_set))
+                    axe_only_crit = sorted(list(axe_crit_set - ibm_crit_set))
+                    ibm_only_crit = sorted(list(ibm_crit_set - axe_crit_set))
+
+                    comp_row = {
+                        "page_url": url,
+                        "page_title": title,
+                        "depth": depth,
+                        "axe_total_violations": axe_tot,
+                        "ibm_total_violations": ibm_tot,
+                        "violations_diff": axe_tot - ibm_tot,
+                        "axe_a_status": "PASS" if axe_a_pass else f"FAIL ({axe_level_counts['WCAG A']})",
+                        "ibm_a_status": "PASS" if ibm_a_pass else f"FAIL ({ibm_level_counts['WCAG A']})",
+                        "a_agreement": a_agree,
+                        "axe_aa_status": "PASS" if axe_aa_pass else f"FAIL ({axe_level_counts['WCAG AA']})",
+                        "ibm_aa_status": "PASS" if ibm_aa_pass else f"FAIL ({ibm_level_counts['WCAG AA']})",
+                        "aa_agreement": aa_agree,
+                        "axe_aaa_status": "PASS" if axe_aaa_pass else f"FAIL ({axe_level_counts['WCAG AAA']})",
+                        "ibm_aaa_status": "PASS" if ibm_aaa_pass else f"FAIL ({ibm_level_counts['WCAG AAA']})",
+                        "aaa_agreement": aaa_agree,
+                        "axe_overall_compliance": axe_compliance_str,
+                        "ibm_overall_compliance": ibm_compliance_str,
+                        "overall_agreement": overall_agree,
+                        "axe_critical_count": axe_impact_counts["critical"],
+                        "axe_serious_count": axe_impact_counts["serious"],
+                        "axe_moderate_count": axe_impact_counts["moderate"],
+                        "axe_minor_count": axe_impact_counts["minor"],
+                        "ibm_violation_count": ibm_impact_counts["violation"],
+                        "ibm_potential_count": ibm_impact_counts["potential"],
+                        "ibm_recommendation_count": ibm_impact_counts["recommendation"],
+                        "ibm_manual_count": ibm_impact_counts["manual"],
+                        "common_criteria": ", ".join(common_crit),
+                        "axe_only_criteria": ", ".join(axe_only_crit),
+                        "ibm_only_criteria": ", ".join(ibm_only_crit),
                     }
-                    ibm_page_rows.append(row)
-                    ibm_detailed_rows.append(row)
+                    comparison_page_rows.append(comp_row)
 
-                ibm_a_fail = ibm_level_counts["WCAG A"] > 0
-                ibm_aa_fail = ibm_level_counts["WCAG AA"] > 0
-                ibm_aaa_fail = ibm_level_counts["WCAG AAA"] > 0
+                    if run_id:
+                        try:
+                            record_page_comparison(
+                                run_id=run_id,
+                                url=url,
+                                comparison_data=comp_row,
+                                db_path=db_path
+                            )
+                        except Exception as dbe:
+                            print(f"  [!] Note: could not write comparison to database: {dbe}")
 
-                if not (ibm_a_fail or ibm_aa_fail or ibm_aaa_fail):
-                    ibm_compliance_str = "WCAG AAA Compliant (Full Pass)"
-                elif not (ibm_a_fail or ibm_aa_fail) and ibm_aaa_fail:
-                    ibm_compliance_str = "WCAG AA Compliant (Failed AAA)"
-                elif not ibm_a_fail and ibm_aa_fail:
-                    ibm_compliance_str = "WCAG A Compliant (Failed AA & AAA)"
-                else:
-                    ibm_compliance_str = "Non-Compliant (Failed Level A Baseline)"
+                    # Build detailed criteria-level side-by-side rows
+                    all_crit_on_page = sorted(list(axe_crit_set | ibm_crit_set))
+                    for c in all_crit_on_page:
+                        c_axe_rows = [r for r in axe_page_rows if c in [x.strip() for x in r["wcag_criteria"].split(",")]]
+                        c_ibm_rows = [r for r in ibm_page_rows if c in [x.strip() for x in r["wcag_criteria"].split(",")]]
 
-                ibm_page_summary_rows.append({
-                    "page_url": url,
-                    "page_title": title,
+                        if c_axe_rows and c_ibm_rows:
+                            status = "Both Engines (Consensus)"
+                            lvl = c_axe_rows[0]["wcag_level"]
+                        elif c_axe_rows:
+                            status = "Deque axe-core Only"
+                            lvl = c_axe_rows[0]["wcag_level"]
+                        else:
+                            status = "IBM Equal Access Only"
+                            lvl = c_ibm_rows[0]["wcag_level"]
+
+                        axe_r_str = "; ".join(sorted(set(r["rule_id"] for r in c_axe_rows))) if c_axe_rows else "None"
+                        axe_imp = c_axe_rows[0]["impact"] if c_axe_rows else "N/A"
+                        axe_inst = sum(r["instances"] for r in c_axe_rows)
+                        axe_desc = c_axe_rows[0]["description"] if c_axe_rows else "Not flagged by axe-core"
+
+                        ibm_r_str = "; ".join(sorted(set(r["rule_id"] for r in c_ibm_rows))) if c_ibm_rows else "None"
+                        ibm_imp = c_ibm_rows[0]["impact"] if c_ibm_rows else "N/A"
+                        ibm_inst = sum(r["instances"] for r in c_ibm_rows)
+                        ibm_desc = c_ibm_rows[0]["description"] if c_ibm_rows else "Not flagged by IBM Equal Access"
+
+                        sel_sample = (c_axe_rows[0]["failing_selector_sample"] if c_axe_rows and c_axe_rows[0]["failing_selector_sample"]
+                                      else (c_ibm_rows[0]["failing_selector_sample"] if c_ibm_rows else ""))
+                        html_sample = (c_axe_rows[0]["failing_html_sample"] if c_axe_rows and c_axe_rows[0]["failing_html_sample"]
+                                       else (c_ibm_rows[0]["failing_html_sample"] if c_ibm_rows else ""))
+
+                        comparison_criteria_rows.append({
+                            "page_url": url,
+                            "page_title": title,
+                            "depth": depth,
+                            "wcag_criteria": c,
+                            "wcag_level": lvl,
+                            "detection_status": status,
+                            "axe_rule_id": axe_r_str,
+                            "axe_impact": axe_imp,
+                            "axe_instances": axe_inst,
+                            "axe_description": axe_desc,
+                            "ibm_rule_id": ibm_r_str,
+                            "ibm_impact": ibm_imp,
+                            "ibm_instances": ibm_inst,
+                            "ibm_message": ibm_desc,
+                            "sample_selector": sel_sample,
+                            "sample_html": html_sample,
+                        })
+
+                    print(f"  -> Axe-Core: {axe_tot} violations ({axe_compliance_str})")
+                    print(f"  -> IBM Equal Access: {ibm_tot} violations ({ibm_compliance_str})")
+                    print(f"  -> Agreement: {overall_agree} (Common Criteria: {len(common_crit)})")
+
+                all_page_results[url] = {
+                    "title": title,
                     "depth": depth,
-                    "wcag_a_status": "PASS" if not ibm_a_fail else f"FAIL ({ibm_level_counts['WCAG A']} rules)",
-                    "wcag_aa_status": "PASS" if not ibm_aa_fail else f"FAIL ({ibm_level_counts['WCAG AA']} rules)",
-                    "wcag_aaa_status": "PASS" if not ibm_aaa_fail else f"FAIL ({ibm_level_counts['WCAG AAA']} rules)",
-                    "overall_compliance": ibm_compliance_str,
-                    "total_violations": len(ibm_grouped_violations),
-                    "violation_count": ibm_impact_counts["violation"],
-                    "potential_count": ibm_impact_counts["potential"],
-                    "recommendation_count": ibm_impact_counts["recommendation"],
-                    "manual_count": ibm_impact_counts["manual"],
-                })
-
-                if run_id:
-                    try:
-                        record_wcag_page_results(
-                            run_id=run_id,
-                            url=url,
-                            title=title,
-                            depth=depth,
-                            compliance_summary={
-                                "level_a": "PASS" if not ibm_a_fail else "FAIL",
-                                "level_aa": "PASS" if not ibm_aa_fail else "FAIL",
-                                "level_aaa": "PASS" if not ibm_aaa_fail else "FAIL",
-                                "overall": ibm_compliance_str,
-                            },
-                            violations=list(ibm_grouped_violations.values()),
-                            engine="ibm-equal-access",
-                            db_path=db_path
-                        )
-                    except Exception as dbe:
-                        print(f"  [!] Note: could not write IBM results to database: {dbe}")
-
-            elif scan_error:
-                ibm_page_summary_rows.append({
-                    "page_url": url,
-                    "page_title": title,
-                    "depth": depth,
-                    "wcag_a_status": "ERROR",
-                    "wcag_aa_status": "ERROR",
-                    "wcag_aaa_status": "ERROR",
-                    "overall_compliance": f"Scan Error: {scan_error}",
-                    "total_violations": 0,
-                    "violation_count": 0,
-                    "potential_count": 0,
-                    "recommendation_count": 0,
-                    "manual_count": 0,
-                })
-
-            # ------------------------------------------------------------------
-            # 3. Build Side-by-Side Comparison for this Page
-            # ------------------------------------------------------------------
-            if engine == "both" and not scan_error:
-                axe_tot = len(axe_violations)
-                ibm_tot = len(ibm_grouped_violations)
-
-                axe_a_pass = axe_level_counts["WCAG A"] == 0
-                ibm_a_pass = ibm_level_counts["WCAG A"] == 0
-                a_agree = "AGREE" if (axe_a_pass == ibm_a_pass) else "DIVERGE"
-
-                axe_aa_pass = axe_level_counts["WCAG AA"] == 0
-                ibm_aa_pass = ibm_level_counts["WCAG AA"] == 0
-                aa_agree = "AGREE" if (axe_aa_pass == ibm_aa_pass) else "DIVERGE"
-
-                axe_aaa_pass = axe_level_counts["WCAG AAA"] == 0
-                ibm_aaa_pass = ibm_level_counts["WCAG AAA"] == 0
-                aaa_agree = "AGREE" if (axe_aaa_pass == ibm_aaa_pass) else "DIVERGE"
-
-                overall_agree = "AGREE" if (a_agree == "AGREE" and aa_agree == "AGREE") else "DIVERGE"
-
-                # Criteria sets comparison
-                axe_crit_set = set()
-                for r in axe_page_rows:
-                    if r["wcag_criteria"] and r["wcag_criteria"] != "N/A":
-                        for c in r["wcag_criteria"].split(","):
-                            axe_crit_set.add(c.strip())
-
-                ibm_crit_set = set()
-                for r in ibm_page_rows:
-                    if r["wcag_criteria"] and r["wcag_criteria"] != "N/A":
-                        for c in r["wcag_criteria"].split(","):
-                            ibm_crit_set.add(c.strip())
-
-                common_crit = sorted(list(axe_crit_set & ibm_crit_set))
-                axe_only_crit = sorted(list(axe_crit_set - ibm_crit_set))
-                ibm_only_crit = sorted(list(ibm_crit_set - axe_crit_set))
-
-                comp_row = {
-                    "page_url": url,
-                    "page_title": title,
-                    "depth": depth,
-                    "axe_total_violations": axe_tot,
-                    "ibm_total_violations": ibm_tot,
-                    "violations_diff": axe_tot - ibm_tot,
-                    "axe_a_status": "PASS" if axe_a_pass else f"FAIL ({axe_level_counts['WCAG A']})",
-                    "ibm_a_status": "PASS" if ibm_a_pass else f"FAIL ({ibm_level_counts['WCAG A']})",
-                    "a_agreement": a_agree,
-                    "axe_aa_status": "PASS" if axe_aa_pass else f"FAIL ({axe_level_counts['WCAG AA']})",
-                    "ibm_aa_status": "PASS" if ibm_aa_pass else f"FAIL ({ibm_level_counts['WCAG AA']})",
-                    "aa_agreement": aa_agree,
-                    "axe_aaa_status": "PASS" if axe_aaa_pass else f"FAIL ({axe_level_counts['WCAG AAA']})",
-                    "ibm_aaa_status": "PASS" if ibm_aaa_pass else f"FAIL ({ibm_level_counts['WCAG AAA']})",
-                    "aaa_agreement": aaa_agree,
-                    "axe_overall_compliance": axe_compliance_str,
-                    "ibm_overall_compliance": ibm_compliance_str,
-                    "overall_agreement": overall_agree,
-                    "axe_critical_count": axe_impact_counts["critical"],
-                    "axe_serious_count": axe_impact_counts["serious"],
-                    "axe_moderate_count": axe_impact_counts["moderate"],
-                    "axe_minor_count": axe_impact_counts["minor"],
-                    "ibm_violation_count": ibm_impact_counts["violation"],
-                    "ibm_potential_count": ibm_impact_counts["potential"],
-                    "ibm_recommendation_count": ibm_impact_counts["recommendation"],
-                    "ibm_manual_count": ibm_impact_counts["manual"],
-                    "common_criteria": ", ".join(common_crit),
-                    "axe_only_criteria": ", ".join(axe_only_crit),
-                    "ibm_only_criteria": ", ".join(ibm_only_crit),
+                    "scan_error": scan_error,
+                    "axe_core": {
+                        "version": active_axe_version,
+                        "overall_compliance": axe_compliance_str,
+                        "violations_count": len(axe_violations),
+                        "violations": axe_page_rows
+                    } if axe_raw else None,
+                    "ibm_equal_access": {
+                        "version": active_ibm_version,
+                        "overall_compliance": ibm_compliance_str,
+                        "violations_count": len(ibm_grouped_violations),
+                        "violations": ibm_page_rows,
+                        "potential_issues": ibm_impact_counts["potential"]
+                    } if ibm_raw else None,
+                    "side_by_side": comp_row if (engine == "both" and not scan_error) else None
                 }
-                comparison_page_rows.append(comp_row)
 
-                if run_id:
-                    try:
-                        record_page_comparison(
-                            run_id=run_id,
-                            url=url,
-                            comparison_data=comp_row,
-                            db_path=db_path
-                        )
-                    except Exception as dbe:
-                        print(f"  [!] Note: could not write comparison to database: {dbe}")
-
-                # Build detailed criteria-level side-by-side rows
-                all_crit_on_page = sorted(list(axe_crit_set | ibm_crit_set))
-                for c in all_crit_on_page:
-                    c_axe_rows = [r for r in axe_page_rows if c in [x.strip() for x in r["wcag_criteria"].split(",")]]
-                    c_ibm_rows = [r for r in ibm_page_rows if c in [x.strip() for x in r["wcag_criteria"].split(",")]]
-
-                    if c_axe_rows and c_ibm_rows:
-                        status = "Both Engines (Consensus)"
-                        lvl = c_axe_rows[0]["wcag_level"]
-                    elif c_axe_rows:
-                        status = "Deque axe-core Only"
-                        lvl = c_axe_rows[0]["wcag_level"]
-                    else:
-                        status = "IBM Equal Access Only"
-                        lvl = c_ibm_rows[0]["wcag_level"]
-
-                    axe_r_str = "; ".join(sorted(set(r["rule_id"] for r in c_axe_rows))) if c_axe_rows else "None"
-                    axe_imp = c_axe_rows[0]["impact"] if c_axe_rows else "N/A"
-                    axe_inst = sum(r["instances"] for r in c_axe_rows)
-                    axe_desc = c_axe_rows[0]["description"] if c_axe_rows else "Not flagged by axe-core"
-
-                    ibm_r_str = "; ".join(sorted(set(r["rule_id"] for r in c_ibm_rows))) if c_ibm_rows else "None"
-                    ibm_imp = c_ibm_rows[0]["impact"] if c_ibm_rows else "N/A"
-                    ibm_inst = sum(r["instances"] for r in c_ibm_rows)
-                    ibm_desc = c_ibm_rows[0]["description"] if c_ibm_rows else "Not flagged by IBM Equal Access"
-
-                    sel_sample = (c_axe_rows[0]["failing_selector_sample"] if c_axe_rows and c_axe_rows[0]["failing_selector_sample"]
-                                  else (c_ibm_rows[0]["failing_selector_sample"] if c_ibm_rows else ""))
-                    html_sample = (c_axe_rows[0]["failing_html_sample"] if c_axe_rows and c_axe_rows[0]["failing_html_sample"]
-                                   else (c_ibm_rows[0]["failing_html_sample"] if c_ibm_rows else ""))
-
-                    comparison_criteria_rows.append({
-                        "page_url": url,
-                        "page_title": title,
-                        "depth": depth,
-                        "wcag_criteria": c,
-                        "wcag_level": lvl,
-                        "detection_status": status,
-                        "axe_rule_id": axe_r_str,
-                        "axe_impact": axe_imp,
-                        "axe_instances": axe_inst,
-                        "axe_description": axe_desc,
-                        "ibm_rule_id": ibm_r_str,
-                        "ibm_impact": ibm_imp,
-                        "ibm_instances": ibm_inst,
-                        "ibm_message": ibm_desc,
-                        "sample_selector": sel_sample,
-                        "sample_html": html_sample,
-                    })
-
-                print(f"  -> Axe-Core: {axe_tot} violations ({axe_compliance_str})")
-                print(f"  -> IBM Equal Access: {ibm_tot} violations ({ibm_compliance_str})")
-                print(f"  -> Agreement: {overall_agree} (Common Criteria: {len(common_crit)})")
-
-            all_page_results[url] = {
-                "title": title,
-                "depth": depth,
-                "scan_error": scan_error,
-                "axe_core": {
-                    "version": active_axe_version,
-                    "overall_compliance": axe_compliance_str,
-                    "violations_count": len(axe_violations),
-                    "violations": axe_page_rows
-                } if axe_raw else None,
-                "ibm_equal_access": {
-                    "version": active_ibm_version,
-                    "overall_compliance": ibm_compliance_str,
-                    "violations_count": len(ibm_grouped_violations),
-                    "violations": ibm_page_rows,
-                    "potential_issues": ibm_impact_counts["potential"]
-                } if ibm_raw else None,
-                "side_by_side": comp_row if (engine == "both" and not scan_error) else None
-            }
-
-        browser.close()
+                emit(
+                    f"Scanned [{i}/{len(target_pages)}] {url} (Axe: {len(axe_violations)}, IBM: {len(ibm_grouped_violations)})",
+                    stage="scanning",
+                    pages_scanned=i,
+                    total_to_scan=len(target_pages),
+                    violations_so_far=len(axe_detailed_rows),
+                    current_url=url,
+                )
+        finally:
+            browser.close()
 
     if run_id:
         try:
-            finish_run(run_id, db_path=db_path)
+            finish_run(run_id, db_path=db_path, status=final_status)
             print(f"\n[*] Audit run '{run_id}' successfully finalized in database ({db_path}).")
         except Exception as dbe:
             print(f"[!] Warning: failed to finalize run in database: {dbe}")
@@ -940,6 +1003,11 @@ def run_scan(
     # Write Reports to CSV & JSON
     # --------------------------------------------------------------------------
     created_reports = []
+    total_p = len(target_pages)
+    agreed_p = sum(1 for r in comparison_page_rows if r["overall_agreement"] == "AGREE")
+    both_crit = set()
+    axe_only_all = set()
+    ibm_only_all = set()
 
     # 1. Side-by-Side Page Comparison Matrix CSV
     if comparison_page_rows:
@@ -954,7 +1022,7 @@ def run_scan(
             "ibm_violation_count", "ibm_potential_count", "ibm_recommendation_count", "ibm_manual_count",
             "common_criteria", "axe_only_criteria", "ibm_only_criteria"
         ]
-        out_page_comp = safe_write_csv("wcag_page_comparison.csv", comp_fields, comparison_page_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_page_comparison.csv"), comp_fields, comparison_page_rows)
         created_reports.append(("wcag_page_comparison.csv", "Side-by-side Page Matrix: Axe-Core vs IBM Equal Access"))
 
     # 2. Side-by-Side Detailed Criteria Comparison CSV
@@ -967,7 +1035,7 @@ def run_scan(
         ]
         # Sort by URL -> Criteria
         comparison_criteria_rows.sort(key=lambda r: (r["page_url"], r["wcag_criteria"]))
-        out_crit_comp = safe_write_csv("wcag_comparison_report.csv", criteria_fields, comparison_criteria_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_comparison_report.csv"), criteria_fields, comparison_criteria_rows)
         created_reports.append(("wcag_comparison_report.csv", "Side-by-side Detailed Criteria & Rule Comparison"))
 
         # 3. Side-by-Side Site Summary Comparison CSV
@@ -990,7 +1058,7 @@ def run_scan(
             {"metric": "Criteria Detected by Both Engines", "axe_core": len(both_crit), "ibm_equal_access": len(both_crit), "comparison_agreement": ", ".join(sorted(both_crit)) or "None"},
             {"metric": "Criteria Detected Exclusively by One Engine", "axe_core": f"Axe only: {len(axe_only_all)} ({', '.join(sorted(axe_only_all)) or 'None'})", "ibm_equal_access": f"IBM only: {len(ibm_only_all)} ({', '.join(sorted(ibm_only_all)) or 'None'})", "comparison_agreement": "Divergent Rules"},
         ]
-        out_summary_comp = safe_write_csv("wcag_comparison_summary.csv", ["metric", "axe_core", "ibm_equal_access", "comparison_agreement"], site_summary_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_comparison_summary.csv"), ["metric", "axe_core", "ibm_equal_access", "comparison_agreement"], site_summary_rows)
         created_reports.append(("wcag_comparison_summary.csv", "Site-wide Side-by-side Executive Comparison Summary"))
 
     # 4. Standard Hierarchical Compliance Report CSV (Axe-Core, preserves existing contract)
@@ -1009,8 +1077,8 @@ def run_scan(
             "impact", "rule_id", "instances", "description",
             "failing_selector_sample", "failing_html_sample", "failure_summary", "help_url", "engine"
         ]
-        safe_write_csv("wcag_compliance_report.csv", compliance_fields, axe_detailed_rows)
-        safe_write_csv("wcag_axe_compliance_report.csv", compliance_fields, axe_detailed_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_compliance_report.csv"), compliance_fields, axe_detailed_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_axe_compliance_report.csv"), compliance_fields, axe_detailed_rows)
         created_reports.append(("wcag_compliance_report.csv", "Hierarchical breakdown labeled WCAG A, AA, AAA (Axe-Core)"))
 
     # 5. Standard Page Compliance Matrix CSV (Axe-Core, preserves existing contract)
@@ -1021,8 +1089,8 @@ def run_scan(
             "overall_compliance", "total_violations",
             "critical_count", "serious_count", "moderate_count", "minor_count"
         ]
-        safe_write_csv("wcag_page_compliance.csv", page_fields, axe_page_summary_rows)
-        safe_write_csv("wcag_axe_page_compliance.csv", page_fields, axe_page_summary_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_page_compliance.csv"), page_fields, axe_page_summary_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_axe_page_compliance.csv"), page_fields, axe_page_summary_rows)
         created_reports.append(("wcag_page_compliance.csv", "Page-by-page A / AA / AAA pass/fail matrix (Axe-Core)"))
 
     # 6. Standard Summary CSV (backwards compatibility)
@@ -1038,7 +1106,7 @@ def run_scan(
             "instances": r["instances"],
             "help_url": r["help_url"],
         } for r in axe_detailed_rows]
-        safe_write_csv("wcag_summary.csv", summary_fields, legacy_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_summary.csv"), summary_fields, legacy_rows)
         created_reports.append(("wcag_summary.csv", "Standard violation summary"))
 
     # 7. IBM Equal Access Individual Reports
@@ -1057,7 +1125,7 @@ def run_scan(
             "impact", "rule_id", "instances", "description",
             "failing_selector_sample", "failing_html_sample", "failure_summary", "help_url", "engine"
         ]
-        safe_write_csv("wcag_ibm_compliance_report.csv", compliance_fields, ibm_detailed_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_ibm_compliance_report.csv"), compliance_fields, ibm_detailed_rows)
         created_reports.append(("wcag_ibm_compliance_report.csv", "Hierarchical breakdown labeled WCAG A, AA, AAA (IBM Equal Access)"))
 
     if ibm_page_summary_rows:
@@ -1067,7 +1135,7 @@ def run_scan(
             "overall_compliance", "total_violations",
             "violation_count", "potential_count", "recommendation_count", "manual_count"
         ]
-        safe_write_csv("wcag_ibm_page_compliance.csv", ibm_page_fields, ibm_page_summary_rows)
+        safe_write_csv(os.path.join(out_dir, "wcag_ibm_page_compliance.csv"), ibm_page_fields, ibm_page_summary_rows)
         created_reports.append(("wcag_ibm_page_compliance.csv", "Page-by-page A / AA / AAA pass/fail matrix (IBM Equal Access)"))
 
     # 8. Unified Dual-Engine JSON Output
@@ -1095,11 +1163,11 @@ def run_scan(
         "pages": all_page_results,
     }
 
-    with open("wcag_results.json", "w", encoding="utf-8") as f:
+    with open(os.path.join(out_dir, "wcag_results.json"), "w", encoding="utf-8") as f:
         json.dump(output_json_payload, f, indent=2, ensure_ascii=False)
     created_reports.append(("wcag_results.json", "Comprehensive dual-engine JSON with DOM elements & comparison"))
 
-    with open("wcag_comparison_results.json", "w", encoding="utf-8") as f:
+    with open(os.path.join(out_dir, "wcag_comparison_results.json"), "w", encoding="utf-8") as f:
         json.dump(output_json_payload, f, indent=2, ensure_ascii=False)
     created_reports.append(("wcag_comparison_results.json", "Full comparison JSON report"))
 
@@ -1115,8 +1183,10 @@ def run_scan(
         print(f"  Overall Engine Agreement: {agreed_p}/{total_p} pages ({pct:.1f}%)")
     print("=" * 80)
     for fname, desc in created_reports:
-        print(f"  -> {fname:<30} ({desc})")
+        print(f"  -> {os.path.join(out_dir, fname):<30} ({desc})")
     print("=" * 80 + "\n")
+
+    return output_json_payload["metadata"]
 
 
 def parse_args():

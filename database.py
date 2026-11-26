@@ -17,6 +17,7 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from datetime import datetime
 
 DEFAULT_DB_PATH = "audit_database.db"
@@ -37,10 +38,12 @@ IMPACT_ORDER = {
 
 
 def get_connection(db_path=DEFAULT_DB_PATH):
-    """Establishes SQLite connection with row factory and foreign keys enabled."""
-    conn = sqlite3.connect(db_path)
+    """Establishes SQLite connection with WAL mode, timeout, row factory, and foreign keys enabled."""
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -48,6 +51,21 @@ def init_db(db_path=DEFAULT_DB_PATH):
     """Initializes tables and indexes in the SQLite database."""
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
+
+        # 0. Scan Batches table (for single & multi-website CSV simultaneous runs)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS scan_batches (
+                batch_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL DEFAULT 'single',
+                name TEXT,
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                total_sites INTEGER DEFAULT 0,
+                completed_sites INTEGER DEFAULT 0,
+                failed_sites INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'running'
+            )
+        """)
 
         # 1. Crawl Runs table
         cursor.execute("""
@@ -59,9 +77,24 @@ def init_db(db_path=DEFAULT_DB_PATH):
                 finished_at TEXT,
                 total_pages_crawled INTEGER DEFAULT 0,
                 total_violations_found INTEGER DEFAULT 0,
-                compliance_grade TEXT DEFAULT 'Pending'
+                compliance_grade TEXT DEFAULT 'Pending',
+                batch_id TEXT,
+                status TEXT DEFAULT 'completed',
+                report_dir TEXT,
+                error_message TEXT
             )
         """)
+
+        cursor.execute("PRAGMA table_info(crawl_runs)")
+        r_cols = {r["name"] for r in cursor.fetchall()}
+        for col_name, col_def in (
+            ("batch_id", "TEXT"),
+            ("status", "TEXT DEFAULT 'completed'"),
+            ("report_dir", "TEXT"),
+            ("error_message", "TEXT"),
+        ):
+            if col_name not in r_cols:
+                cursor.execute(f"ALTER TABLE crawl_runs ADD COLUMN {col_name} {col_def}")
 
         # 2. Crawled Pages table
         cursor.execute("""
@@ -187,24 +220,121 @@ def init_db(db_path=DEFAULT_DB_PATH):
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_wcag_violations_page ON wcag_violations(run_id, page_url)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_wcag_violations_engine ON wcag_violations(run_id, engine)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_page_links_source ON page_links(run_id, source_url)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_crawl_runs_batch ON crawl_runs(batch_id)")
 
         conn.commit()
 
 
-def start_run(start_url, base_domain, db_path=DEFAULT_DB_PATH):
+def create_batch(mode="single", name="", total_sites=1, db_path=DEFAULT_DB_PATH, batch_id=None):
+    """Creates a scan batch record for single or multi-website simultaneous runs."""
+    init_db(db_path)
+    batch_id = batch_id or f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    created_at = datetime.now().isoformat()
+    with get_connection(db_path) as conn:
+        conn.execute("""
+            INSERT INTO scan_batches (batch_id, mode, name, created_at, total_sites, status)
+            VALUES (?, ?, ?, ?, ?, 'running')
+        """, (batch_id, mode, name, created_at, total_sites))
+        conn.commit()
+    return batch_id
+
+
+def update_batch_progress(batch_id, db_path=DEFAULT_DB_PATH):
+    """Recomputes batch completion stats from its child crawl_runs."""
+    if not batch_id:
+        return
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status IN ('queued', 'crawling', 'scanning', 'running') THEN 1 ELSE 0 END) AS active
+            FROM crawl_runs
+            WHERE batch_id = ?
+        """, (batch_id,))
+        row = cursor.fetchone()
+        if not row:
+            return
+        total = row["total"] or 0
+        completed = row["completed"] or 0
+        failed = row["failed"] or 0
+        active = row["active"] or 0
+
+        if active > 0:
+            status = "running"
+            finished_at = None
+        elif total == 0:
+            status = "completed"
+            finished_at = datetime.now().isoformat()
+        elif failed == total:
+            status = "failed"
+            finished_at = datetime.now().isoformat()
+        elif failed > 0:
+            status = "partial"
+            finished_at = datetime.now().isoformat()
+        else:
+            status = "completed"
+            finished_at = datetime.now().isoformat()
+
+        cursor.execute("""
+            UPDATE scan_batches SET
+                completed_sites = ?,
+                failed_sites = ?,
+                status = ?,
+                finished_at = COALESCE(?, finished_at)
+            WHERE batch_id = ?
+        """, (completed, failed, status, finished_at, batch_id))
+        conn.commit()
+
+
+def start_run(start_url, base_domain, db_path=DEFAULT_DB_PATH, batch_id=None, report_dir=None, run_id=None, status="running"):
     """Registers a new crawl & audit run in the database."""
     init_db(db_path)
-    run_id = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    run_id = run_id or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     started_at = datetime.now().isoformat()
 
     with get_connection(db_path) as conn:
         conn.execute("""
-            INSERT INTO crawl_runs (run_id, start_url, base_domain, started_at)
-            VALUES (?, ?, ?, ?)
-        """, (run_id, start_url, base_domain, started_at))
+            INSERT INTO crawl_runs (run_id, start_url, base_domain, started_at, batch_id, status, report_dir)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (run_id, start_url, base_domain, started_at, batch_id, status, report_dir))
         conn.commit()
 
     return run_id
+
+
+def update_run_status(run_id, status, report_dir=None, error_message=None, db_path=DEFAULT_DB_PATH):
+    """Updates the live execution status of a run."""
+    with get_connection(db_path) as conn:
+        conn.execute("""
+            UPDATE crawl_runs SET
+                status = ?,
+                report_dir = COALESCE(?, report_dir),
+                error_message = COALESCE(?, error_message)
+            WHERE run_id = ?
+        """, (status, report_dir, error_message, run_id))
+        conn.commit()
+
+
+def fail_run(run_id, error_message, db_path=DEFAULT_DB_PATH):
+    """Marks a crawl/audit run as failed with an error message."""
+    finished_at = datetime.now().isoformat()
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM crawled_pages WHERE run_id = ?", (run_id,))
+        page_count = cursor.fetchone()[0]
+        cursor.execute("""
+            UPDATE crawl_runs SET
+                finished_at = ?,
+                total_pages_crawled = ?,
+                status = 'failed',
+                compliance_grade = 'Scan Failed',
+                error_message = ?
+            WHERE run_id = ?
+        """, (finished_at, page_count, str(error_message)[:500], run_id))
+        conn.commit()
 
 
 def record_page(run_id, page_record, db_path=DEFAULT_DB_PATH):
@@ -448,7 +578,7 @@ def record_page_comparison(run_id, url, comparison_data, db_path=DEFAULT_DB_PATH
         conn.commit()
 
 
-def finish_run(run_id, db_path=DEFAULT_DB_PATH):
+def finish_run(run_id, db_path=DEFAULT_DB_PATH, status="completed", grade_override=None):
     """Finalizes run statistics and computes overall compliance grade."""
     finished_at = datetime.now().isoformat()
 
@@ -458,16 +588,30 @@ def finish_run(run_id, db_path=DEFAULT_DB_PATH):
         cursor.execute("SELECT COUNT(*) FROM crawled_pages WHERE run_id = ?", (run_id,))
         page_count = cursor.fetchone()[0]
 
-        cursor.execute("SELECT COUNT(*) FROM wcag_violations WHERE run_id = ?", (run_id,))
-        violation_count = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM crawled_pages WHERE run_id = ? AND scanned_for_wcag = 1", (run_id,))
+        scanned_count = cursor.fetchone()[0]
 
-        cursor.execute("""
+        # Count primary engine (axe-core / NULL), or fall back to all if only IBM was run
+        cursor.execute("SELECT COUNT(*) FROM wcag_violations WHERE run_id = ? AND (engine = 'axe-core' OR engine IS NULL)", (run_id,))
+        axe_count = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM wcag_violations WHERE run_id = ?", (run_id,))
+        all_count = cursor.fetchone()[0]
+        violation_count = axe_count if axe_count > 0 or all_count == 0 else all_count
+
+        engine_clause = "AND (engine = 'axe-core' OR engine IS NULL)" if (axe_count > 0 or all_count == 0) else ""
+        cursor.execute(f"""
             SELECT wcag_level, COUNT(*) FROM wcag_violations
-            WHERE run_id = ? GROUP BY wcag_level
+            WHERE run_id = ? {engine_clause} GROUP BY wcag_level
         """, (run_id,))
         level_counts = dict(cursor.fetchall())
 
-        if violation_count == 0:
+        if grade_override:
+            grade = grade_override
+        elif page_count == 0:
+            grade = "No Pages Crawled"
+        elif scanned_count == 0:
+            grade = "Crawl Only (WCAG Not Scanned)"
+        elif violation_count == 0:
             grade = "WCAG AAA Compliant (Full Pass)"
         elif "WCAG A" not in level_counts and "WCAG AA" not in level_counts:
             grade = "WCAG AA Compliant (Failed AAA)"
@@ -481,9 +625,10 @@ def finish_run(run_id, db_path=DEFAULT_DB_PATH):
                 finished_at = ?,
                 total_pages_crawled = ?,
                 total_violations_found = ?,
-                compliance_grade = ?
+                compliance_grade = ?,
+                status = ?
             WHERE run_id = ?
-        """, (finished_at, page_count, violation_count, grade, run_id))
+        """, (finished_at, page_count, violation_count, grade, status, run_id))
 
         conn.commit()
 
@@ -497,17 +642,321 @@ def get_latest_run_id(db_path=DEFAULT_DB_PATH):
         return row[0] if row else None
 
 
-def list_runs(db_path=DEFAULT_DB_PATH):
-    """Returns all recorded crawl runs."""
+def list_runs(db_path=DEFAULT_DB_PATH, batch_id=None):
+    """Returns all recorded crawl runs (optionally filtered by batch_id)."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        if batch_id:
+            cursor.execute("""
+                SELECT run_id, start_url, base_domain, started_at, finished_at,
+                       total_pages_crawled, total_violations_found, compliance_grade,
+                       batch_id, COALESCE(status, 'completed') AS status, report_dir, error_message
+                FROM crawl_runs WHERE batch_id = ? ORDER BY started_at ASC
+            """, (batch_id,))
+        else:
+            cursor.execute("""
+                SELECT run_id, start_url, base_domain, started_at, finished_at,
+                       total_pages_crawled, total_violations_found, compliance_grade,
+                       batch_id, COALESCE(status, 'completed') AS status, report_dir, error_message
+                FROM crawl_runs ORDER BY started_at DESC
+            """)
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def list_batches(db_path=DEFAULT_DB_PATH):
+    """Returns all recorded scan batches ordered newest first."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT batch_id, mode, name, created_at, finished_at,
+                   total_sites, completed_sites, failed_sites, status
+            FROM scan_batches ORDER BY created_at DESC
+        """)
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def get_batch_details(batch_id, db_path=DEFAULT_DB_PATH):
+    """Returns batch metadata and all child runs for the batch."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM scan_batches WHERE batch_id = ?", (batch_id,))
+        batch = cursor.fetchone()
+        if not batch:
+            return None
+        batch_dict = dict(batch)
+        batch_dict["runs"] = list_runs(db_path=db_path, batch_id=batch_id)
+        return batch_dict
+
+
+def get_run_report_data(run_id, db_path=DEFAULT_DB_PATH):
+    """Returns comprehensive structured report data (including dual-engine comparisons) for a single website run."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT run_id, start_url, base_domain, started_at, finished_at,
-                   total_pages_crawled, total_violations_found, compliance_grade
-            FROM crawl_runs ORDER BY started_at DESC
-        """)
-        return [dict(r) for r in cursor.fetchall()]
+                   total_pages_crawled, total_violations_found, compliance_grade,
+                   batch_id, COALESCE(status, 'completed') AS status, report_dir, error_message
+            FROM crawl_runs WHERE run_id = ?
+        """, (run_id,))
+        run_row = cursor.fetchone()
+        if not run_row:
+            return None
+        run_info = dict(run_row)
+
+        cursor.execute("""
+            SELECT p.page_id, p.url, p.final_url, p.depth, p.http_status, p.title,
+                   p.content_type, p.response_time_ms, p.found_on,
+                   p.internal_link_count, p.external_link_count,
+                   p.scanned_for_wcag, p.wcag_a_status, p.wcag_aa_status,
+                   p.wcag_aaa_status, p.overall_wcag_status, p.total_violations,
+                   p.ibm_wcag_a_status, p.ibm_wcag_aa_status, p.ibm_wcag_aaa_status,
+                   p.ibm_overall_wcag_status, p.ibm_total_violations, p.comparison_agreement,
+                   COALESCE(SUM(CASE WHEN v.impact = 'critical' THEN 1 ELSE 0 END), 0) AS critical_count,
+                   COALESCE(SUM(CASE WHEN v.impact = 'serious' THEN 1 ELSE 0 END), 0) AS serious_count,
+                   COALESCE(SUM(CASE WHEN v.impact = 'moderate' THEN 1 ELSE 0 END), 0) AS moderate_count,
+                   COALESCE(SUM(CASE WHEN v.impact = 'minor' THEN 1 ELSE 0 END), 0) AS minor_count
+            FROM crawled_pages p
+            LEFT JOIN wcag_violations v ON p.run_id = v.run_id AND p.url = v.page_url AND (v.engine = 'axe-core' OR v.engine IS NULL)
+            WHERE p.run_id = ?
+            GROUP BY p.page_id
+            ORDER BY p.depth, p.url
+        """, (run_id,))
+        pages = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT violation_id, page_url, page_title, depth, wcag_level, wcag_criteria,
+                   impact, rule_id, instances_count, description,
+                   failing_selector_sample, failing_html_sample, help_url,
+                   COALESCE(engine, 'axe-core') AS engine
+            FROM wcag_violations
+            WHERE run_id = ?
+            ORDER BY COALESCE(engine, 'axe-core'),
+                     CASE wcag_level
+                         WHEN 'WCAG A' THEN 1
+                         WHEN 'WCAG AA' THEN 2
+                         WHEN 'WCAG AAA' THEN 3
+                         ELSE 4
+                     END,
+                     CASE impact
+                         WHEN 'critical' THEN 1
+                         WHEN 'serious' THEN 2
+                         WHEN 'moderate' THEN 3
+                         WHEN 'minor' THEN 4
+                         ELSE 5
+                     END,
+                     page_url, wcag_criteria, rule_id
+        """, (run_id,))
+        violations = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT e.node_id, e.violation_id, e.page_url, v.wcag_level, v.wcag_criteria,
+                   v.impact, v.rule_id, COALESCE(v.engine, 'axe-core') AS engine,
+                   e.target_selector, e.html_snippet, e.failure_summary
+            FROM wcag_element_nodes e
+            JOIN wcag_violations v ON e.violation_id = v.violation_id
+            WHERE e.run_id = ?
+            ORDER BY CASE v.impact
+                         WHEN 'critical' THEN 1
+                         WHEN 'serious' THEN 2
+                         WHEN 'moderate' THEN 3
+                         WHEN 'minor' THEN 4
+                         ELSE 5
+                     END,
+                     e.page_url
+            LIMIT 1000
+        """, (run_id,))
+        element_nodes = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT * FROM wcag_comparisons WHERE run_id = ? ORDER BY page_url
+        """, (run_id,))
+        comparisons = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT wcag_level, COUNT(*) AS rule_count, COALESCE(SUM(instances_count), 0) AS instance_count
+            FROM wcag_violations WHERE run_id = ? AND (engine = 'axe-core' OR engine IS NULL)
+            GROUP BY wcag_level
+        """, (run_id,))
+        level_breakdown = {r["wcag_level"]: {"rules": r["rule_count"], "instances": r["instance_count"]} for r in cursor.fetchall()}
+
+        cursor.execute("""
+            SELECT impact, COUNT(*) AS rule_count, COALESCE(SUM(instances_count), 0) AS instance_count
+            FROM wcag_violations WHERE run_id = ? AND (engine = 'axe-core' OR engine IS NULL)
+            GROUP BY impact
+        """, (run_id,))
+        severity_breakdown = {r["impact"]: {"rules": r["rule_count"], "instances": r["instance_count"]} for r in cursor.fetchall()}
+
+        cursor.execute("""
+            SELECT rule_id, wcag_level, wcag_criteria, impact, description, help_url,
+                   COALESCE(engine, 'axe-core') AS engine,
+                   COUNT(*) AS affected_pages, COALESCE(SUM(instances_count), 0) AS total_instances
+            FROM wcag_violations WHERE run_id = ?
+            GROUP BY rule_id, wcag_level, impact, engine
+            ORDER BY total_instances DESC, affected_pages DESC
+            LIMIT 15
+        """, (run_id,))
+        top_rules = [dict(r) for r in cursor.fetchall()]
+
+        return {
+            "run": run_info,
+            "pages": pages,
+            "violations": violations,
+            "element_nodes": element_nodes,
+            "comparisons": comparisons,
+            "level_breakdown": level_breakdown,
+            "severity_breakdown": severity_breakdown,
+            "top_rules": top_rules,
+            "stats": {
+                "total_pages": len(pages),
+                "scanned_pages": sum(1 for p in pages if p["scanned_for_wcag"]),
+                "total_violations": len(violations),
+                "total_element_instances": sum(v["instances_count"] for v in violations),
+                "avg_response_time_ms": round(
+                    sum(p["response_time_ms"] or 0 for p in pages) / len(pages), 1
+                ) if pages else 0.0,
+            },
+        }
+
+
+def get_analytics_summary(db_path=DEFAULT_DB_PATH, batch_id=None):
+    """Aggregates visual analytics chart data across all runs or a specific batch_id."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+
+        where_runs = "WHERE r.batch_id = ?" if batch_id else ""
+        params = (batch_id,) if batch_id else ()
+
+        cursor.execute(f"""
+            SELECT r.run_id, r.start_url, r.base_domain, r.started_at, r.finished_at,
+                   COALESCE(r.status, 'completed') AS status,
+                   r.total_pages_crawled, r.total_violations_found, r.compliance_grade,
+                   COALESCE((SELECT AVG(p.response_time_ms) FROM crawled_pages p WHERE p.run_id = r.run_id), 0) AS avg_latency_ms,
+                   COALESCE((SELECT SUM(CASE WHEN v.wcag_level = 'WCAG A' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id AND (v.engine = 'axe-core' OR v.engine IS NULL)), 0) AS wcag_a_rules,
+                   COALESCE((SELECT SUM(CASE WHEN v.wcag_level = 'WCAG AA' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id AND (v.engine = 'axe-core' OR v.engine IS NULL)), 0) AS wcag_aa_rules,
+                   COALESCE((SELECT SUM(CASE WHEN v.wcag_level = 'WCAG AAA' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id AND (v.engine = 'axe-core' OR v.engine IS NULL)), 0) AS wcag_aaa_rules,
+                   COALESCE((SELECT SUM(CASE WHEN v.impact = 'critical' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id), 0) AS critical_rules,
+                   COALESCE((SELECT SUM(CASE WHEN v.impact = 'serious' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id), 0) AS serious_rules,
+                   COALESCE((SELECT SUM(CASE WHEN v.impact = 'moderate' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id), 0) AS moderate_rules,
+                   COALESCE((SELECT SUM(CASE WHEN v.impact = 'minor' THEN 1 ELSE 0 END) FROM wcag_violations v WHERE v.run_id = r.run_id), 0) AS minor_rules
+            FROM crawl_runs r
+            {where_runs}
+            ORDER BY r.started_at DESC
+            LIMIT 30
+        """, params)
+        per_run_metrics = [
+            {
+                **dict(row),
+                "avg_latency_ms": round(row["avg_latency_ms"] or 0.0, 1),
+            }
+            for row in cursor.fetchall()
+        ]
+
+        grade_distribution = {
+            "WCAG AAA": 0,
+            "WCAG AA": 0,
+            "WCAG A": 0,
+            "Non-Compliant": 0,
+            "Other / Running": 0,
+        }
+        status_distribution = {
+            "completed": 0,
+            "running": 0,
+            "queued": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
+        for r in per_run_metrics:
+            st = (r["status"] or "completed").lower()
+            if st in ("crawling", "scanning", "running"):
+                status_distribution["running"] += 1
+            elif st in status_distribution:
+                status_distribution[st] += 1
+            else:
+                status_distribution["completed"] += 1
+
+            g = (r["compliance_grade"] or "").lower()
+            if "aaa compliant" in g:
+                grade_distribution["WCAG AAA"] += 1
+            elif "aa compliant" in g:
+                grade_distribution["WCAG AA"] += 1
+            elif "a compliant" in g:
+                grade_distribution["WCAG A"] += 1
+            elif "non-compliant" in g or "failed" in g:
+                grade_distribution["Non-Compliant"] += 1
+            else:
+                grade_distribution["Other / Running"] += 1
+
+        if batch_id:
+            cursor.execute("""
+                SELECT v.wcag_level, COUNT(*) AS rules, COALESCE(SUM(v.instances_count), 0) AS instances
+                FROM wcag_violations v
+                JOIN crawl_runs r ON v.run_id = r.run_id
+                WHERE r.batch_id = ? AND (v.engine = 'axe-core' OR v.engine IS NULL)
+                GROUP BY v.wcag_level
+            """, (batch_id,))
+        else:
+            cursor.execute("""
+                SELECT wcag_level, COUNT(*) AS rules, COALESCE(SUM(instances_count), 0) AS instances
+                FROM wcag_violations
+                WHERE engine = 'axe-core' OR engine IS NULL
+                GROUP BY wcag_level
+            """)
+        level_totals = {r["wcag_level"]: {"rules": r["rules"], "instances": r["instances"]} for r in cursor.fetchall()}
+
+        if batch_id:
+            cursor.execute("""
+                SELECT v.impact, COUNT(*) AS rules, COALESCE(SUM(v.instances_count), 0) AS instances
+                FROM wcag_violations v
+                JOIN crawl_runs r ON v.run_id = r.run_id
+                WHERE r.batch_id = ?
+                GROUP BY v.impact
+            """, (batch_id,))
+        else:
+            cursor.execute("""
+                SELECT impact, COUNT(*) AS rules, COALESCE(SUM(instances_count), 0) AS instances
+                FROM wcag_violations
+                GROUP BY impact
+            """)
+        severity_totals = {r["impact"]: {"rules": r["rules"], "instances": r["instances"]} for r in cursor.fetchall()}
+
+        if batch_id:
+            cursor.execute("""
+                SELECT v.rule_id, v.wcag_level, v.impact, v.description,
+                       COUNT(DISTINCT v.page_url) AS affected_pages,
+                       COALESCE(SUM(v.instances_count), 0) AS total_instances
+                FROM wcag_violations v
+                JOIN crawl_runs r ON v.run_id = r.run_id
+                WHERE r.batch_id = ?
+                GROUP BY v.rule_id, v.wcag_level, v.impact
+                ORDER BY total_instances DESC
+                LIMIT 10
+            """, (batch_id,))
+        else:
+            cursor.execute("""
+                SELECT rule_id, wcag_level, impact, description,
+                       COUNT(DISTINCT page_url) AS affected_pages,
+                       COALESCE(SUM(instances_count), 0) AS total_instances
+                FROM wcag_violations
+                GROUP BY rule_id, wcag_level, impact
+                ORDER BY total_instances DESC
+                LIMIT 10
+            """)
+        top_rules = [dict(r) for r in cursor.fetchall()]
+
+        return {
+            "batch_id": batch_id,
+            "grade_distribution": grade_distribution,
+            "status_distribution": status_distribution,
+            "level_totals": level_totals,
+            "severity_totals": severity_totals,
+            "per_run_metrics": per_run_metrics,
+            "top_rules": top_rules,
+        }
 
 
 def export_to_csv(
@@ -518,7 +967,8 @@ def export_to_csv(
     out_elements="wcag_failing_elements.csv",
     out_page_comparison="wcag_page_comparison.csv",
     out_comparison_report="wcag_comparison_report.csv",
-    out_ibm_compliance="wcag_ibm_compliance_report.csv"
+    out_ibm_compliance="wcag_ibm_compliance_report.csv",
+    output_dir=None,
 ):
     """
     Downloads/exports full audit data from the SQLite database into downloadable CSV files.
@@ -530,6 +980,15 @@ def export_to_csv(
         if not run_id:
             print("[!] No runs found in database to export.")
             return
+
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        out_compliance = os.path.join(output_dir, os.path.basename(out_compliance))
+        out_pages = os.path.join(output_dir, os.path.basename(out_pages))
+        out_elements = os.path.join(output_dir, os.path.basename(out_elements))
+        out_page_comparison = os.path.join(output_dir, os.path.basename(out_page_comparison))
+        out_comparison_report = os.path.join(output_dir, os.path.basename(out_comparison_report))
+        out_ibm_compliance = os.path.join(output_dir, os.path.basename(out_ibm_compliance))
 
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
